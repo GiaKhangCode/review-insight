@@ -19,9 +19,24 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 logger = logging.getLogger(__name__)
 
-TEMPLATE_VARIABLES = frozenset({"review"})
-# LangChain templates write variables as {review}; Langfuse (mustache) as {{review}}.
-_LANGCHAIN_VAR, _MUSTACHE_VAR = "{review}", "{{review}}"
+ZERO_SHOT_VARIABLES = frozenset({"review"})
+FEW_SHOT_VARIABLES = frozenset({"review", "examples"})
+# Any other set (a typo, or literal braces that were not doubled) is rejected at load time.
+TEMPLATE_VARIABLES = (ZERO_SHOT_VARIABLES, FEW_SHOT_VARIABLES)
+
+
+def _to_mustache(text: str) -> str:
+    """LangChain writes variables as {review}; Langfuse (mustache) as {{review}}."""
+    for name in FEW_SHOT_VARIABLES:
+        text = text.replace(f"{{{name}}}", f"{{{{{name}}}}}")
+    return text
+
+
+def _from_mustache(text: str) -> str:
+    for name in FEW_SHOT_VARIABLES:
+        text = text.replace(f"{{{{{name}}}}}", f"{{{name}}}")
+    return text
+
 
 # Anything that could pass for the <review> / </review> delimiter, in any case or spacing.
 # Only its "<" is escaped: the rest of the customer's text stays exactly as written.
@@ -51,9 +66,10 @@ class PromptSpec(BaseModel):
     @model_validator(mode="after")
     def _variables_are_exactly_the_expected_ones(self) -> Self:
         found = set(_build_template(self.system, self.user).input_variables)
-        if found != TEMPLATE_VARIABLES:
+        if found not in TEMPLATE_VARIABLES:
+            expected = " or ".join(str(sorted(variables)) for variables in TEMPLATE_VARIABLES)
             raise ValueError(
-                f"template variables must be {sorted(TEMPLATE_VARIABLES)}, found {sorted(found)} "
+                f"template variables must be {expected}, found {sorted(found)} "
                 "(literal braces must be doubled: {{ }})"
             )
         return self
@@ -64,8 +80,8 @@ class PromptSpec(BaseModel):
             # A literal "{{" would become ambiguous with mustache variables.
             raise ValueError("literal double braces cannot be converted to a Langfuse prompt")
         return [
-            {"role": "system", "content": self.system.replace(_LANGCHAIN_VAR, _MUSTACHE_VAR)},
-            {"role": "user", "content": self.user.replace(_LANGCHAIN_VAR, _MUSTACHE_VAR)},
+            {"role": "system", "content": _to_mustache(self.system)},
+            {"role": "user", "content": _to_mustache(self.user)},
         ]
 
     @classmethod
@@ -73,7 +89,7 @@ class PromptSpec(BaseModel):
         """Rebuild (and re-validate) a spec from a Langfuse chat prompt and its config."""
         if [message.get("role") for message in messages] != ["system", "user"]:
             raise ValueError("expected exactly a system message and a user message")
-        system, user = (m["content"].replace(_MUSTACHE_VAR, _LANGCHAIN_VAR) for m in messages)
+        system, user = (_from_mustache(m["content"]) for m in messages)
         return cls(
             name=name,
             version=config["yaml_version"],  # ours, not Langfuse's auto-incremented number
@@ -97,9 +113,23 @@ class PromptBundle:
     def ref(self) -> str:
         return f"{self.name}@v{self.version}"
 
-    def render(self, review: str) -> list[BaseMessage]:
-        # The review is passed as a variable value, so braces in it are never interpreted.
-        return self.template.format_messages(review=sanitize_review(review))
+    @property
+    def uses_examples(self) -> bool:
+        return "examples" in self.template.input_variables
+
+    def render(self, review: str, *, examples: str | None = None) -> list[BaseMessage]:
+        """Fill the template. Values are never parsed as templates, so braces stay literal.
+
+        `examples` is a block built by the few-shot formatter, which sanitizes each example
+        review itself: the block carries its own <review> tags on purpose.
+        """
+        if self.uses_examples != (examples is not None):
+            needs = "requires" if self.uses_examples else "does not take"
+            raise ValueError(f"prompt {self.ref} {needs} examples")
+        values = {"review": sanitize_review(review)}
+        if examples is not None:
+            values["examples"] = examples
+        return self.template.format_messages(**values)
 
 
 def fingerprint_of(spec: PromptSpec) -> str:
