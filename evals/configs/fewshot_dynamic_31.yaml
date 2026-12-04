@@ -1,0 +1,24 @@
+# Config 5 (SPEC §7.1): dynamic few-shot (k=5), gemini-3.1-flash-lite.
+# Run: uv run python -m evals.run --config evals/configs/fewshot_dynamic_31.yaml --split dev_100
+# Needs data/embeddings/train.npz (uv run python scripts/embed_train.py). Identical to
+# fewshot_dynamic_35.yaml except for the model, and to fewshot_static_31.yaml except for
+# the fewshot section: the comparison isolates how the examples are chosen.
+
+name: fewshot_dynamic_31
+analyzer: gemini
+seed: 42 # unused by the LLM (no sampling control on newer models); kept for the record
+
+gemini:
+  model: gemini-3.1-flash-lite
+  prompt: prompts/analyze_v3.yaml
+  min_interval_s: 5.0 # 12 RPM, under the 15 RPM free-tier limit (docs/GEMINI.md)
+  repair: true # one repair retry for rejected answers; first-try quality is reported too
+  fewshot:
+    strategy: dynamic
+    # The k train reviews nearest to each review by cosine similarity, most similar last.
+    k: 5
+    index: data/embeddings/train.npz # train only: scored reviews are never in the pool
+    embedding_model: gemini-embedding-2 # must match the model that built the index
+    # Query embeddings: one request per review, cached in evals/.cache/embeddings, so
+    # configs 5 and 6 share them. 0.7 s = ~86 RPM, under the 100 RPM limit.
+    min_interval_s: 0.7
