@@ -42,19 +42,34 @@ def bundle(tmp_path: Path) -> PromptBundle:
 # --- Loading -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version", [1, 2])
+COMMITTED_VERSIONS = [1, 2, 3]
+FEW_SHOT_VERSIONS = {3}
+
+
+@pytest.mark.parametrize("version", COMMITTED_VERSIONS)
 def test_the_committed_prompts_load(version: int) -> None:
     bundle = load_prompt(REPO_ROOT / f"prompts/analyze_v{version}.yaml")
 
     assert (bundle.name, bundle.version) == ("analyze_review", version)
     assert bundle.ref == f"analyze_review@v{version}"
+    assert bundle.uses_examples == (version in FEW_SHOT_VERSIONS)
 
 
 def test_each_prompt_version_has_distinct_text() -> None:
     # A new version number with unchanged text would make two "versions" indistinguishable.
-    v1, v2 = (load_prompt(REPO_ROOT / f"prompts/analyze_v{n}.yaml") for n in (1, 2))
+    bundles = [load_prompt(REPO_ROOT / f"prompts/analyze_v{n}.yaml") for n in COMMITTED_VERSIONS]
 
-    assert v1.fingerprint != v2.fingerprint
+    assert len({bundle.fingerprint for bundle in bundles}) == len(COMMITTED_VERSIONS)
+
+
+@pytest.mark.parametrize("version", sorted(FEW_SHOT_VERSIONS))
+def test_the_few_shot_prompts_convert_to_langfuse(version: int) -> None:
+    # sync_prompts.py must be able to push them: no literal "{{" in the text.
+    messages = load_prompt_spec(
+        REPO_ROOT / f"prompts/analyze_v{version}.yaml"
+    ).to_langfuse_messages()
+
+    assert "{{examples}}" in messages[0]["content"] + messages[1]["content"]
 
 
 @pytest.mark.parametrize(
@@ -257,3 +272,77 @@ def test_a_broken_remote_prompt_falls_back_instead_of_serving_it(
 
     assert bundle.source == "local"
     assert "falling back" in caplog.text
+
+
+# --- Few-shot examples (T10) -------------------------------------------------------------
+
+FEWSHOT_SPEC = SPEC | {
+    "system": "You analyze reviews.\n\nSolved examples:\n{examples}",
+}
+EXAMPLES = '<example>\n<review>pin trâu</review>\n{"aspects": []}\n</example>'
+
+
+@pytest.fixture
+def fewshot(tmp_path: Path) -> PromptBundle:
+    return load_prompt(_write(tmp_path, FEWSHOT_SPEC))
+
+
+def test_a_prompt_may_declare_an_examples_variable(fewshot: PromptBundle) -> None:
+    assert fewshot.uses_examples
+
+
+def test_a_zero_shot_prompt_does_not_use_examples(bundle: PromptBundle) -> None:
+    assert not bundle.uses_examples
+
+
+def test_examples_without_the_review_are_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        load_prompt(_write(tmp_path, SPEC | {"user": "{examples}"}))
+
+
+def test_render_puts_the_examples_in_the_prompt(fewshot: PromptBundle) -> None:
+    system, human = fewshot.render("máy nóng", examples=EXAMPLES)
+
+    assert str(system.content).endswith(EXAMPLES)
+    assert human.content == "<review>\nmáy nóng\n</review>\n"
+
+
+def test_json_braces_in_the_examples_are_kept_literally(fewshot: PromptBundle) -> None:
+    # Example answers are JSON: their braces are values, never template variables.
+    system, _ = fewshot.render("máy nóng", examples=EXAMPLES)
+
+    assert '{"aspects": []}' in str(system.content)
+
+
+def test_examples_are_not_sanitized_by_render(fewshot: PromptBundle) -> None:
+    # The example block carries its own <review> tags on purpose; the few-shot formatter
+    # sanitizes each example review before building it.
+    system, _ = fewshot.render("máy nóng", examples=EXAMPLES)
+
+    assert "<review>pin trâu</review>" in str(system.content)
+
+
+def test_a_few_shot_prompt_requires_examples(fewshot: PromptBundle) -> None:
+    with pytest.raises(ValueError, match="examples"):
+        fewshot.render("máy nóng")
+
+
+def test_examples_for_a_zero_shot_prompt_are_an_error(bundle: PromptBundle) -> None:
+    # Dropping them silently would make a "few-shot" config quietly run zero-shot.
+    with pytest.raises(ValueError, match="examples"):
+        bundle.render("máy nóng", examples=EXAMPLES)
+
+
+def test_the_examples_variable_survives_the_langfuse_round_trip(tmp_path: Path) -> None:
+    path = _write(tmp_path, FEWSHOT_SPEC)
+    spec = load_prompt_spec(path)
+    messages = spec.to_langfuse_messages()
+    remote = FakeRemotePrompt(prompt=messages, version=3, config={"yaml_version": 1})
+
+    bundle = load_prompt_by_label(
+        "analyze_review", label="production", registry=FakeRegistry(remote), fallback=V1
+    )
+
+    assert "{{examples}}" in messages[0]["content"]
+    assert bundle.source == "langfuse"
+    assert bundle.fingerprint == load_prompt(path).fingerprint

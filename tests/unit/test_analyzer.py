@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.runnables import RunnableLambda
 from pydantic import SecretStr
 
+from review_insight.data.visfd import AspectLabel, GoldReview
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.analyzer import (
@@ -18,6 +19,7 @@ from review_insight.llm.analyzer import (
     build_gemini_call,
 )
 from review_insight.llm.errors import InvalidLLMOutput
+from review_insight.llm.fewshot import format_examples
 from review_insight.llm.pricing import PriceTable, TokenUsage, UnknownModelError
 from review_insight.llm.prompts import load_prompt
 
@@ -317,3 +319,95 @@ def test_build_gemini_call_needs_no_network() -> None:
 
     assert isinstance(call, LangChainModelCall)
     assert call.model == "gemini-3.1-flash-lite"
+
+
+# --- Few-shot examples (T10) -------------------------------------------------------------
+
+FEW_SHOT_PROMPT = load_prompt(REPO_ROOT / "prompts/analyze_v3.yaml")
+EXAMPLE_REVIEWS = [
+    GoldReview(
+        split="train",
+        index=index,
+        text=text,
+        n_star=5,
+        posted_at=None,
+        labels=frozenset({AspectLabel(Aspect.BATTERY, Sentiment.POSITIVE)}),
+    )
+    for index, text in [(41, "pin trâu"), (7, "pin xài 2 ngày")]
+]
+
+
+class FakeStrategy:
+    """Stands in for StaticFewShot / DynamicFewShot and records what it was asked."""
+
+    name = "fake"
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def select(self, review: str) -> list[GoldReview]:
+        self.asked.append(review)
+        return list(EXAMPLE_REVIEWS)
+
+
+def _few_shot(call: FakeCall | SequenceCall, strategy: FakeStrategy) -> ReviewAnalyzer:
+    return ReviewAnalyzer(call=call, prompt=FEW_SHOT_PROMPT, prices=PRICES, fewshot=strategy)
+
+
+async def test_the_selected_examples_are_rendered_into_the_prompt() -> None:
+    call, strategy = FakeCall(_raw(GROUNDED)), FakeStrategy()
+
+    await _few_shot(call, strategy).analyze(REVIEW)
+
+    [messages] = call.sent
+    assert format_examples(EXAMPLE_REVIEWS) in str(messages[0].content)
+    assert f"<review>\n{REVIEW}\n</review>" in str(messages[1].content)
+
+
+async def test_the_strategy_is_given_the_review_to_analyze() -> None:
+    strategy = FakeStrategy()
+
+    await _few_shot(FakeCall(_raw(GROUNDED)), strategy).analyze(REVIEW)
+
+    assert strategy.asked == [REVIEW]
+
+
+async def test_the_analysis_records_which_examples_were_shown() -> None:
+    # Needed to debug a bad answer: which examples did the model see?
+    analysis = await _few_shot(FakeCall(_raw(GROUNDED)), FakeStrategy()).analyze(REVIEW)
+
+    assert analysis.examples == (41, 7)  # in prompt order
+    assert analysis.fewshot == "fake"
+
+
+async def test_a_zero_shot_analysis_records_no_examples() -> None:
+    analysis = await ReviewAnalyzer(
+        call=FakeCall(_raw(GROUNDED)), prompt=PROMPT, prices=PRICES
+    ).analyze(REVIEW)
+
+    assert (analysis.examples, analysis.fewshot) == ((), None)
+
+
+async def test_the_repair_attempt_reuses_the_same_examples() -> None:
+    # Selecting again would cost another embedding call and could change the examples.
+    call = SequenceCall(_raw(None, error=DUPLICATE), _raw(GROUNDED))
+    strategy = FakeStrategy()
+
+    analysis = await _few_shot(call, strategy).analyze(REVIEW)
+
+    assert analysis.attempts == 2
+    assert len(strategy.asked) == 1
+    assert call.sent[1][0] == call.sent[0][0]  # same system message, examples included
+
+
+def test_a_few_shot_prompt_without_a_strategy_fails_at_construction() -> None:
+    # Fail when the analyzer is built (startup, start of an eval), not on the first review.
+    with pytest.raises(ValueError, match="examples"):
+        ReviewAnalyzer(call=FakeCall(_raw(GROUNDED)), prompt=FEW_SHOT_PROMPT, prices=PRICES)
+
+
+def test_a_strategy_with_a_zero_shot_prompt_fails_at_construction() -> None:
+    with pytest.raises(ValueError, match="examples"):
+        ReviewAnalyzer(
+            call=FakeCall(_raw(GROUNDED)), prompt=PROMPT, prices=PRICES, fewshot=FakeStrategy()
+        )

@@ -6,7 +6,10 @@ import logging
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+import numpy as np
 import pytest
 from langchain_core.messages import BaseMessage
 from pydantic import ValidationError
@@ -15,6 +18,7 @@ from evals.run import RunConfig, load_config, run, score, select_reviews
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.analyzer import RawCall
+from review_insight.llm.fewshot import EmbeddingIndex
 from review_insight.llm.pricing import TokenUsage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -283,10 +287,14 @@ class ScriptedCall:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.systems: list[str] = []  # system message of every call
 
     async def __call__(self, messages: Sequence[BaseMessage]) -> RawCall:
         self.calls += 1
-        prompt = "\n".join(str(m.content) for m in messages)
+        self.systems.append(str(messages[0].content))
+        # Only the user message holds the review to analyze; few-shot examples (in the
+        # system message) may contain the same texts.
+        prompt = str(messages[1].content)
         review = next(text for text in _ANSWERS if f"\n{text}\n" in prompt)
         is_repair = "previous answer was rejected" in str(messages[-1].content)
         output = _REPAIRED[review] if is_repair else _ANSWERS[review]
@@ -376,6 +384,7 @@ def test_llm_run_reports_reliability_cost_and_provenance(
         "prompt": "analyze_review@v1",
         "prompt_fingerprint": result["analyzer"]["prompt_fingerprint"],
         "pricing_retrieved": "2026-11-21",
+        "fewshot": None,  # zero-shot prompt
     }
 
 
@@ -528,3 +537,397 @@ def test_langfuse_failures_never_lose_the_results_file(
 
     assert path.exists()  # the eval (and the money spent on it) is kept
     assert "langfuse is down" in caplog.text
+
+
+# --- Few-shot configs (T10) --------------------------------------------------------------
+
+STATIC_INDICES = [4064, 4267, 221, 2976, 4441]  # hand-picked from train, see the configs
+
+
+@pytest.mark.parametrize("name", ["fewshot_static_31", "fewshot_static_35"])
+def test_the_committed_static_few_shot_configs_are_valid(name: str) -> None:
+    config = load_config(REPO_ROOT / f"evals/configs/{name}.yaml")
+
+    assert config.gemini is not None
+    assert config.gemini.prompt == "prompts/analyze_v3.yaml"
+    assert config.gemini.fewshot is not None
+    assert config.gemini.fewshot.strategy == "static"
+    assert config.gemini.fewshot.indices == STATIC_INDICES
+
+
+def test_the_static_configs_differ_only_in_name_and_model() -> None:
+    # One variable per comparison: 3.1 vs 3.5 must see the very same prompt and examples.
+    c31, c35 = (
+        load_config(REPO_ROOT / f"evals/configs/fewshot_static_{v}.yaml").model_dump()
+        for v in ("31", "35")
+    )
+    for config in (c31, c35):
+        config.pop("name")
+        config["gemini"].pop("model")
+
+    assert c31 == c35
+
+
+def test_the_static_few_shot_prompt_differs_from_zero_shot_only_in_the_examples() -> None:
+    zero = load_config(REPO_ROOT / "evals/configs/zeroshot_31.yaml").model_dump()
+    few = load_config(REPO_ROOT / "evals/configs/fewshot_static_31.yaml").model_dump()
+
+    for config in (zero, few):
+        config.pop("name")
+        config["gemini"].pop("prompt")
+        config["gemini"].pop("fewshot")
+
+    assert zero == few
+
+
+# Train rows that together cover all 10 aspects, so StaticFewShot accepts indices 0..4.
+_COVERING_TRAIN = [
+    ("màn hình đẹp camera nét", "{SCREEN#Positive};{CAMERA#Positive};"),
+    ("vân tay nhạy pin trâu", "{FEATURES#Positive};{BATTERY#Positive};"),
+    ("máy lag bộ nhớ ít", "{PERFORMANCE#Negative};{STORAGE#Negative};"),
+    ("thiết kế đẹp giá cao", "{DESIGN#Positive};{PRICE#Negative};"),
+    ("máy ổn shop nhiệt tình", "{GENERAL#Positive};{SER&ACC#Positive};"),
+]
+
+
+@pytest.fixture
+def fewshot_raw_dir(raw_dir: Path) -> Path:
+    _write_split(raw_dir / "Train.csv", _COVERING_TRAIN, repeat=1)  # index 0..4
+    return raw_dir
+
+
+@pytest.fixture
+def static_config(gemini_config: RunConfig) -> RunConfig:
+    gemini = gemini_config.gemini.model_dump() if gemini_config.gemini else {}
+    return RunConfig.model_validate(
+        gemini_config.model_dump()
+        | {
+            "name": "fewshot_static_31",
+            "gemini": gemini
+            | {
+                "prompt": str(REPO_ROOT / "prompts/analyze_v3.yaml"),
+                "fewshot": {"strategy": "static", "indices": [4, 0, 1, 2, 3]},
+            },
+        }
+    )
+
+
+def _run_scripted(
+    config: RunConfig, tmp_path: Path, raw_dir: Path, samples_path: Path
+) -> tuple[dict[str, Any], ScriptedCall]:
+    call = ScriptedCall()
+    path = run(
+        config,
+        split="test",
+        limit=None,
+        raw_dir=raw_dir,
+        samples_path=samples_path,
+        results_dir=tmp_path / "results",
+        git_sha="abc1234",
+        today=date(2026, 11, 28),
+        model_call=call,
+        pricing_path=REPO_ROOT / "config/pricing.yaml",
+    )
+    return json.loads(path.read_text(encoding="utf-8")), call
+
+
+def test_a_static_run_shows_the_examples_to_the_model(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, static_config: RunConfig
+) -> None:
+    _, call = _run_scripted(static_config, tmp_path, fewshot_raw_dir, samples_path)
+
+    assert call.calls == 5
+    for system in call.systems:  # the same block, in the configured order, on every call
+        assert system.count("<example>") == 5
+        assert system.index("máy ổn shop nhiệt tình") < system.index("màn hình đẹp camera nét")
+
+
+def test_a_static_run_records_its_examples_in_the_results(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, static_config: RunConfig
+) -> None:
+    result, _ = _run_scripted(static_config, tmp_path, fewshot_raw_dir, samples_path)
+
+    assert result["analyzer"]["prompt"] == "analyze_review@v3"
+    assert result["analyzer"]["fewshot"] == {"strategy": "static", "examples": [4, 0, 1, 2, 3]}
+
+
+def test_a_zero_shot_run_records_no_few_shot(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    result, _ = _run_scripted(gemini_config, tmp_path, raw_dir, samples_path)
+
+    assert result["analyzer"]["fewshot"] is None
+
+
+def test_a_few_shot_prompt_without_examples_fails_before_any_call(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    assert gemini_config.gemini is not None
+    gemini = gemini_config.gemini.model_dump() | {
+        "prompt": str(REPO_ROOT / "prompts/analyze_v3.yaml")
+    }
+    config = RunConfig.model_validate(gemini_config.model_dump() | {"gemini": gemini})
+    call = ScriptedCall()
+
+    with pytest.raises(ValueError, match="examples"):
+        run(
+            config,
+            split="test",
+            limit=None,
+            raw_dir=raw_dir,
+            samples_path=samples_path,
+            results_dir=tmp_path / "results",
+            git_sha="abc1234",
+            today=date(2026, 11, 28),
+            model_call=call,
+            pricing_path=REPO_ROOT / "config/pricing.yaml",
+        )
+    assert call.calls == 0
+
+
+@pytest.mark.parametrize(
+    "fewshot",
+    [
+        {"strategy": "static", "indices": []},  # no examples
+        {"strategy": "static"},  # no indices
+        {"strategy": "random", "indices": [1]},  # unknown strategy
+        {"strategy": "static", "indices": [1], "k": 5},  # unknown key
+    ],
+)
+def test_invalid_few_shot_sections_are_rejected(
+    gemini_config: RunConfig, fewshot: dict[str, object]
+) -> None:
+    assert gemini_config.gemini is not None
+    gemini = gemini_config.gemini.model_dump() | {"fewshot": fewshot}
+
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(gemini_config.model_dump() | {"gemini": gemini})
+
+
+# --- Dynamic few-shot (T10) --------------------------------------------------------------
+
+DYNAMIC_SECTION = {
+    "strategy": "dynamic",
+    "k": 5,
+    "index": "data/embeddings/train.npz",
+    "embedding_model": "gemini-embedding-2",
+    "min_interval_s": 0.7,
+}
+
+
+@pytest.mark.parametrize("name", ["fewshot_dynamic_31", "fewshot_dynamic_35"])
+def test_the_committed_dynamic_few_shot_configs_are_valid(name: str) -> None:
+    config = load_config(REPO_ROOT / f"evals/configs/{name}.yaml")
+
+    assert config.gemini is not None
+    assert config.gemini.prompt == "prompts/analyze_v3.yaml"
+    assert config.gemini.fewshot is not None
+    assert config.gemini.fewshot.model_dump() == DYNAMIC_SECTION
+
+
+def test_the_dynamic_configs_differ_only_in_name_and_model() -> None:
+    c31, c35 = (
+        load_config(REPO_ROOT / f"evals/configs/fewshot_dynamic_{v}.yaml").model_dump()
+        for v in ("31", "35")
+    )
+    for config in (c31, c35):
+        config.pop("name")
+        config["gemini"].pop("model")
+
+    assert c31 == c35
+
+
+@pytest.mark.parametrize("model", ["31", "35"])
+def test_static_and_dynamic_differ_only_in_how_examples_are_chosen(model: str) -> None:
+    # Same prompt, model and settings: the comparison isolates the selection strategy.
+    static, dynamic = (
+        load_config(REPO_ROOT / f"evals/configs/fewshot_{s}_{model}.yaml").model_dump()
+        for s in ("static", "dynamic")
+    )
+    for config in (static, dynamic):
+        config.pop("name")
+        config["gemini"].pop("fewshot")
+
+    assert static == dynamic
+
+
+# 2-D train vectors for _COVERING_TRAIN (indices 0..4), and query vectors by review text.
+_TRAIN_VECTORS = [[1.0, 0.0], [0.0, 1.0], [0.8, 0.6], [0.6, 0.8], [-1.0, 0.0]]
+_QUERY_VECTORS = {"pin trâu dùng cả ngày": [0.0, 1.0], "camera chụp đẹp": [1.0, 0.0]}
+_OTHER_QUERY = [-1.0, 0.0]
+# Nearest 2 by cosine, most similar last, per Test.csv index (see _ROWS).
+_EXPECTED_EXAMPLES = {"0": [3, 1], "1": [1, 4], "2": [2, 0], "3": [1, 4], "4": [1, 4]}
+
+
+class FakeQueryEmbedder:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def aembed_query(self, text: str) -> list[float]:
+        self.texts.append(text)
+        return _QUERY_VECTORS.get(text, _OTHER_QUERY)
+
+
+def _save_index(path: Path, *, model: str = "gemini-embedding-2") -> Path:
+    EmbeddingIndex(
+        indices=np.arange(len(_TRAIN_VECTORS), dtype=np.int64),
+        vectors=np.asarray(_TRAIN_VECTORS, dtype=np.float32),
+        model=model,
+    ).save(path)
+    return path
+
+
+@pytest.fixture
+def dynamic_config(static_config: RunConfig, tmp_path: Path) -> RunConfig:
+    assert static_config.gemini is not None
+    index = _save_index(tmp_path / "train.npz")
+    fewshot = DYNAMIC_SECTION | {"k": 2, "index": str(index)}
+    return RunConfig.model_validate(
+        static_config.model_dump()
+        | {
+            "name": "fewshot_dynamic_31",
+            "gemini": static_config.gemini.model_dump() | {"fewshot": fewshot},
+        }
+    )
+
+
+def _run_dynamic(
+    config: RunConfig,
+    tmp_path: Path,
+    raw_dir: Path,
+    samples_path: Path,
+    *,
+    embedder: FakeQueryEmbedder,
+    call: ScriptedCall,
+    langfuse: RecordingLangfuse | None = None,
+) -> dict[str, Any]:
+    path = run(
+        config,
+        split="test",
+        limit=None,
+        raw_dir=raw_dir,
+        samples_path=samples_path,
+        results_dir=tmp_path / "results",
+        git_sha="abc1234",
+        today=date(2026, 12, 4),
+        model_call=call,
+        embedder=embedder,
+        pricing_path=REPO_ROOT / "config/pricing.yaml",
+        langfuse=langfuse,
+    )
+    result: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return result
+
+
+def test_a_dynamic_run_shows_each_review_its_nearest_train_reviews(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    embedder, call = FakeQueryEmbedder(), ScriptedCall()
+
+    _run_dynamic(
+        dynamic_config, tmp_path, fewshot_raw_dir, samples_path, embedder=embedder, call=call
+    )
+
+    assert len(embedder.texts) == 5  # one query embedding per review: repairs reuse it
+    battery_prompt = call.systems[0]  # "pin trâu dùng cả ngày" is Test.csv index 0
+    assert battery_prompt.count("<example>") == 2
+    # Nearest last: "vân tay nhạy pin trâu" (index 1) after "thiết kế đẹp giá cao" (3).
+    assert battery_prompt.index("thiết kế đẹp giá cao") < battery_prompt.index(
+        "vân tay nhạy pin trâu"
+    )
+
+
+def test_a_dynamic_run_records_the_examples_of_every_review(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    result = _run_dynamic(
+        dynamic_config,
+        tmp_path,
+        fewshot_raw_dir,
+        samples_path,
+        embedder=FakeQueryEmbedder(),
+        call=ScriptedCall(),
+    )
+
+    # Indices only, keyed by the scored review's index: no review text in a results file.
+    assert result["analyzer"]["fewshot"] == {
+        "strategy": "dynamic",
+        "k": 2,
+        "embedding_model": "gemini-embedding-2",
+        "examples": _EXPECTED_EXAMPLES,
+    }
+
+
+def test_a_dynamic_run_sends_each_items_examples_to_langfuse(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    langfuse = RecordingLangfuse()
+
+    _run_dynamic(
+        dynamic_config,
+        tmp_path,
+        fewshot_raw_dir,
+        samples_path,
+        embedder=FakeQueryEmbedder(),
+        call=ScriptedCall(),
+        langfuse=langfuse,
+    )
+
+    [experiment] = langfuse.experiments
+    task = experiment["task"]
+    assert callable(task)
+    output = task(item=SimpleNamespace(metadata={"index": 2}))
+    assert output["examples"] == [2, 0]  # what the model saw for that review, in order
+
+
+def test_an_index_built_with_another_model_fails_before_any_call(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    # Vectors from two models live in different spaces: their cosine means nothing.
+    assert dynamic_config.gemini is not None and dynamic_config.gemini.fewshot is not None
+    _save_index(Path(dynamic_config.gemini.fewshot.index), model="text-embedding-004")
+    embedder, call = FakeQueryEmbedder(), ScriptedCall()
+
+    with pytest.raises(ValueError, match="text-embedding-004"):
+        _run_dynamic(
+            dynamic_config, tmp_path, fewshot_raw_dir, samples_path, embedder=embedder, call=call
+        )
+    assert (embedder.texts, call.calls) == ([], 0)
+
+
+def test_a_missing_index_says_how_to_build_it(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    assert dynamic_config.gemini is not None and dynamic_config.gemini.fewshot is not None
+    Path(dynamic_config.gemini.fewshot.index).unlink()
+    call = ScriptedCall()
+
+    with pytest.raises(FileNotFoundError, match=r"embed_train\.py"):
+        _run_dynamic(
+            dynamic_config,
+            tmp_path,
+            fewshot_raw_dir,
+            samples_path,
+            embedder=FakeQueryEmbedder(),
+            call=call,
+        )
+    assert call.calls == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"k": 0},  # no examples
+        {"min_interval_s": 0},  # no throttle
+        {"indices": [1, 2]},  # static's key on a dynamic section
+        {"index": None},  # no embeddings
+    ],
+)
+def test_invalid_dynamic_sections_are_rejected(
+    gemini_config: RunConfig, change: dict[str, object]
+) -> None:
+    assert gemini_config.gemini is not None
+    gemini = gemini_config.gemini.model_dump() | {"fewshot": DYNAMIC_SECTION | change}
+
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(gemini_config.model_dump() | {"gemini": gemini})

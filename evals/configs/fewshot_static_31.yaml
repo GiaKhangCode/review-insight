@@ -1,0 +1,24 @@
+# Config 3 (SPEC §7.1): static few-shot (k=5), gemini-3.1-flash-lite.
+# Run: uv run python -m evals.run --config evals/configs/fewshot_static_31.yaml --split dev_100
+# Identical to fewshot_static_35.yaml except for the model, and to zeroshot_31.yaml except
+# for the prompt (v3 = v2 + examples) and the fewshot section: one variable per comparison.
+
+name: fewshot_static_31
+analyzer: gemini
+seed: 42 # unused by the LLM (no sampling control on newer models); kept for the record
+
+gemini:
+  model: gemini-3.1-flash-lite
+  prompt: prompts/analyze_v3.yaml
+  min_interval_s: 5.0 # 12 RPM, under the 15 RPM free-tier limit (docs/GEMINI.md)
+  repair: true # one repair retry for rejected answers; first-try quality is reported too
+  fewshot:
+    strategy: static
+    # Train reviews picked by hand (T10), shown in this order. Together they cover all 10
+    # aspects with 4 positive, 7 negative and 2 neutral labels and 1-5 stars. Two are typed
+    # without diacritics (4064, 4267: train has only 4 such reviews), three with them.
+    # Rejected while picking: reviews whose gold label contradicts the prompt's aspect
+    # definitions (e.g. touch response labelled FEATURES; the prompt says SCREEN) or looks
+    # wrong ("chip cui bap" labelled neutral). Only indices are committed: UIT-ViSFD text
+    # must not be redistributed.
+    indices: [4064, 4267, 221, 2976, 4441]

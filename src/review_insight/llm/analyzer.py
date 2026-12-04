@@ -6,6 +6,7 @@ Three layers, each replaceable on its own:
 - `LangChainModelCall`: the adapter over `with_structured_output(..., include_raw=True)`.
 Caching, throttling, retries and fallback are `ModelCall` wrappers, so the analyzer never
 changes. A rejected answer gets one repair retry: the same conversation plus the reason.
+A few-shot prompt gets its examples from a `FewShotStrategy`, chosen once per review.
 """
 
 import time
@@ -21,6 +22,7 @@ from pydantic import SecretStr
 from review_insight.domain.grounding import UngroundedEvidenceError, validate_grounded
 from review_insight.domain.schemas import AnalysisResult
 from review_insight.llm.errors import InvalidLLMOutput
+from review_insight.llm.fewshot import FewShotStrategy, format_examples
 from review_insight.llm.pricing import PriceTable, TokenUsage
 from review_insight.llm.prompts import PromptBundle, sanitize_review
 
@@ -66,6 +68,8 @@ class Analysis:
     cached: bool  # True only if every attempt was replayed from a cache
     evidence_total: int  # evidence spans in the final schema-valid output
     evidence_ungrounded: int
+    fewshot: str | None = None  # strategy name; None for a zero-shot prompt
+    examples: tuple[int, ...] = ()  # train review indices shown, in prompt order
 
     def unwrap(self) -> AnalysisResult:
         """The accepted result, or `InvalidLLMOutput` (for callers that want exceptions)."""
@@ -87,25 +91,48 @@ class _Attempt:
 
 class ReviewAnalyzer:
     def __init__(
-        self, *, call: ModelCall, prompt: PromptBundle, prices: PriceTable, repair: bool = True
+        self,
+        *,
+        call: ModelCall,
+        prompt: PromptBundle,
+        prices: PriceTable,
+        repair: bool = True,
+        fewshot: FewShotStrategy | None = None,
     ) -> None:
+        # Checked here, not on the first review: a misconfigured service must not start.
+        if prompt.uses_examples != (fewshot is not None):
+            problem = (
+                "uses examples but no few-shot strategy was given"
+                if prompt.uses_examples
+                else "takes no examples but a few-shot strategy was given"
+            )
+            raise ValueError(f"prompt {prompt.ref} {problem}")
         self._call = call
         self._prompt = prompt
         self._prices = prices
         self._repair = repair
+        self._fewshot = fewshot
 
     async def analyze(self, text: str) -> Analysis:
-        messages = self._prompt.render(text)
+        examples: tuple[int, ...] = ()
+        block: str | None = None
+        if self._fewshot is not None:
+            # Chosen once: the repair attempt continues the same conversation.
+            picked = await self._fewshot.select(text)
+            examples = tuple(review.index for review in picked)
+            block = format_examples(picked)
+        messages = self._prompt.render(text, examples=block)
+
         first = await self._attempt(messages, text)
         if first.failure is None or not self._repair:
-            return self._combine(first)
+            return self._combine(first, examples=examples)
 
         # One repair: the same conversation plus the rejection reason. The reason echoes
         # model output (which may echo the review), so it is untrusted and sanitized too.
         reason = sanitize_review(first.error or "the answer was rejected")
         repair = HumanMessage(content=_REPAIR_INSTRUCTION.format(error=reason))
         second = await self._attempt([*messages, repair], text)
-        return self._combine(first, second)
+        return self._combine(first, second, examples=examples)
 
     async def _attempt(self, messages: Sequence[BaseMessage], text: str) -> _Attempt:
         raw = await self._call(messages)
@@ -124,7 +151,7 @@ class ReviewAnalyzer:
             return _Attempt(raw, cost, None, "ungrounded", str(exc), total, len(exc.ungrounded))
         return _Attempt(raw, cost, raw.output, None, None, total, 0)
 
-    def _combine(self, *attempts: _Attempt) -> Analysis:
+    def _combine(self, *attempts: _Attempt, examples: tuple[int, ...]) -> Analysis:
         first, final = attempts[0], attempts[-1]
         return Analysis(
             result=final.result,
@@ -144,6 +171,8 @@ class ReviewAnalyzer:
             cached=all(a.raw.cached for a in attempts),
             evidence_total=final.evidence_total,
             evidence_ungrounded=final.evidence_ungrounded,
+            fewshot=self._fewshot.name if self._fewshot is not None else None,
+            examples=examples,
         )
 
 

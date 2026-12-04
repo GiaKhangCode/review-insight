@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 import yaml
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langfuse import Langfuse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -41,10 +42,26 @@ from evals.metrics import (
     latency_percentiles,
     pair_scores,
 )
-from evals.model_cache import DEFAULT_CACHE_DIR, DiskCachedCall, ThrottledCall
+from evals.model_cache import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_EMBEDDING_CACHE_DIR,
+    DiskCachedCall,
+    DiskCachedEmbedder,
+    RetryingEmbedder,
+    ThrottledCall,
+    ThrottledEmbedder,
+)
 from review_insight.config import Settings
 from review_insight.data.visfd import GoldReview, Split, load_split
 from review_insight.llm.analyzer import ModelCall, ReviewAnalyzer, build_gemini_call
+from review_insight.llm.fewshot import (
+    EMBEDDING_TASK_TYPE,
+    DynamicFewShot,
+    EmbeddingIndex,
+    FewShotStrategy,
+    QueryEmbedder,
+    StaticFewShot,
+)
 from review_insight.llm.pricing import DEFAULT_PRICING_PATH, PriceTable, load_price_table
 from review_insight.llm.prompts import load_prompt
 from review_insight.llm.resilience import RetryingCall
@@ -79,6 +96,29 @@ class TuneParams(_Strict):
     exclude_sample: str | None = None
 
 
+class StaticFewShotParams(_Strict):
+    strategy: Literal["static"]
+    # Train review indices, shown in this order. Indices only: review text is never committed.
+    indices: list[int] = Field(min_length=1)
+
+
+class DynamicFewShotParams(_Strict):
+    strategy: Literal["dynamic"]
+    k: int = Field(ge=1)
+    # Precomputed train vectors (scripts/embed_train.py), relative to the repo root.
+    index: str
+    # Must be the model that built the index: vectors of two models are not comparable.
+    embedding_model: str
+    # Between query-embedding request starts. 0.7 s = ~86 RPM, under the 100 RPM limit.
+    min_interval_s: float = Field(gt=0)
+
+
+# `strategy` picks the class, so a key of the other strategy is an error, not ignored.
+FewShotParams = Annotated[
+    StaticFewShotParams | DynamicFewShotParams, Field(discriminator="strategy")
+]
+
+
 class GeminiParams(_Strict):
     model: str
     prompt: str  # path to a prompts/*.yaml file, relative to the repo root
@@ -86,6 +126,9 @@ class GeminiParams(_Strict):
     min_interval_s: float = Field(default=5.0, gt=0)
     # One repair retry for rejected answers. First-try quality is reported either way.
     repair: bool = True
+    # None for a zero-shot prompt. The prompt and this section must agree (checked when
+    # the analyzer is built, before any call).
+    fewshot: FewShotParams | None = None
 
 
 class RunConfig(_Strict):
@@ -250,6 +293,7 @@ class _Prediction:
     cached: bool = False
     evidence_total: int = 0
     evidence_ungrounded: int = 0
+    examples: tuple[int, ...] = ()  # train indices shown to the model, in prompt order
 
 
 def _predict_tfidf(model: TfidfBaseline, gold: Sequence[GoldReview]) -> list[_Prediction]:
@@ -282,6 +326,7 @@ async def _predict_llm(analyzer: ReviewAnalyzer, gold: Sequence[GoldReview]) -> 
                 cached=analysis.cached,
                 evidence_total=analysis.evidence_total,
                 evidence_ungrounded=analysis.evidence_ungrounded,
+                examples=analysis.examples,
             )
         )
         if i % 10 == 0 or i == len(gold):
@@ -314,6 +359,82 @@ def _reliability(predictions: Sequence[_Prediction]) -> dict[str, Any]:
             "ungrounded": sum(p.failure == "ungrounded" for p in predictions),
         },
         "cache_hits": sum(p.cached for p in predictions),
+    }
+
+
+def _build_fewshot(
+    params: GeminiParams,
+    *,
+    raw_dir: Path,
+    embedder: QueryEmbedder | None,
+    embedding_cache_dir: Path,
+) -> FewShotStrategy | None:
+    """The example strategy of a config. The pool is train: never a split that is scored.
+
+    Every check (index file, embedding model, pool) runs here, before any API call.
+    """
+    fewshot = params.fewshot
+    if fewshot is None:
+        return None
+    train = load_split("train", raw_dir=raw_dir)
+    if isinstance(fewshot, StaticFewShotParams):
+        return StaticFewShot(train, indices=fewshot.indices)
+
+    path = Path(fewshot.index)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"embedding index {path} not found: build it with "
+            "`uv run python scripts/embed_train.py`"
+        )
+    index = EmbeddingIndex.load(path)
+    if index.model != fewshot.embedding_model:
+        raise ValueError(
+            f"{path} was built with {index.model!r}, but the config embeds queries with "
+            f"{fewshot.embedding_model!r}: vectors of two models are not comparable"
+        )
+    return DynamicFewShot(
+        train,
+        index=index,
+        embedder=embedder or _real_query_embedder(fewshot, cache_dir=embedding_cache_dir),
+        k=fewshot.k,
+    )
+
+
+def _real_query_embedder(params: DynamicFewShotParams, *, cache_dir: Path) -> QueryEmbedder:
+    """Cache( Retry( Throttle( Gemini embeddings ) ) ): one paid request per distinct review.
+
+    Same task type as the train vectors (scripts/embed_train.py), so both are comparable.
+    """
+    settings = Settings()
+    gemini = GoogleGenerativeAIEmbeddings(
+        model=params.embedding_model,
+        api_key=settings.require_google_api_key(),
+        task_type=EMBEDDING_TASK_TYPE,
+    )
+    throttled = ThrottledEmbedder(gemini, min_interval_s=params.min_interval_s)
+    return DiskCachedEmbedder(
+        RetryingEmbedder(throttled), cache_dir=cache_dir, model=params.embedding_model
+    )
+
+
+def _fewshot_info(
+    params: GeminiParams, gold: Sequence[GoldReview], predictions: Sequence[_Prediction]
+) -> dict[str, Any] | None:
+    """What the results file records about the examples: train indices only, never text."""
+    fewshot = params.fewshot
+    if fewshot is None:
+        return None
+    if isinstance(fewshot, StaticFewShotParams):
+        return {"strategy": "static", "examples": list(fewshot.indices)}
+    return {
+        "strategy": "dynamic",
+        "k": fewshot.k,
+        "embedding_model": fewshot.embedding_model,
+        # Keyed by the scored review's index (JSON keys are strings).
+        "examples": {
+            str(review.index): list(prediction.examples)
+            for review, prediction in zip(gold, predictions, strict=True)
+        },
     }
 
 
@@ -355,6 +476,8 @@ def _log_to_langfuse(
         outputs[review.index] = {"aspects": pairs_json(prediction.pairs)}
         if is_llm:
             outputs[review.index]["failure"] = prediction.failure
+        if prediction.examples:  # few-shot: what the model saw for this review
+            outputs[review.index]["examples"] = list(prediction.examples)
     try:
         url = log_dataset_run(
             langfuse,
@@ -385,8 +508,10 @@ def run(
     git_sha: str,
     today: date,
     model_call: ModelCall | None = None,  # injected in tests; None = real Gemini + cache
+    embedder: QueryEmbedder | None = None,  # injected in tests; None = real, cached (dynamic)
     pricing_path: Path = DEFAULT_PRICING_PATH,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    embedding_cache_dir: Path = DEFAULT_EMBEDDING_CACHE_DIR,
     langfuse: Langfuse | None = None,  # None: no tracing, no dataset run
 ) -> Path:
     gold = select_reviews(split, raw_dir=raw_dir, samples_path=samples_path, limit=limit)
@@ -407,8 +532,18 @@ def run(
         call = model_call or _real_model_call(
             config.gemini, cache_dir=cache_dir, langfuse=langfuse, prices=prices
         )
+        fewshot = _build_fewshot(
+            config.gemini,
+            raw_dir=raw_dir,
+            embedder=embedder,
+            embedding_cache_dir=embedding_cache_dir,
+        )
         analyzer = ReviewAnalyzer(
-            call=call, prompt=prompt, prices=prices, repair=config.gemini.repair
+            call=call,
+            prompt=prompt,
+            prices=prices,
+            repair=config.gemini.repair,
+            fewshot=fewshot,
         )
         predictions = asyncio.run(_predict_llm(analyzer, gold))
         info = {
@@ -416,6 +551,7 @@ def run(
             "prompt": prompt.ref,
             "prompt_fingerprint": prompt.fingerprint,
             "pricing_retrieved": prices.retrieved.isoformat(),
+            "fewshot": _fewshot_info(config.gemini, gold, predictions),
         }
     else:
         model, info = _fit_tfidf(config, tuning, raw_dir=raw_dir)

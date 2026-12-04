@@ -1,4 +1,5 @@
-"""Eval-only ModelCall wrappers: on-disk response cache and request throttling."""
+"""Eval-only wrappers: on-disk caches, request throttling and retries, for model calls and
+query embeddings."""
 
 from collections.abc import Sequence
 from pathlib import Path
@@ -6,7 +7,13 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
-from evals.model_cache import DiskCachedCall, ThrottledCall
+from evals.model_cache import (
+    DiskCachedCall,
+    DiskCachedEmbedder,
+    RetryingEmbedder,
+    ThrottledCall,
+    ThrottledEmbedder,
+)
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.analyzer import RawCall
@@ -191,4 +198,156 @@ async def test_spacing_is_start_to_start_so_slow_calls_do_not_add_waits() -> Non
     await throttled(_messages("a"))
     await throttled(_messages("b"))
 
+    assert clock.slept == []
+
+
+# --- Query embedder wrappers (dynamic few-shot) ------------------------------------------
+
+
+class CountingEmbedder:
+    def __init__(self, vector: list[float] | None = None) -> None:
+        self.vector = vector or [0.6, 0.8]
+        self.texts: list[str] = []
+
+    async def aembed_query(self, text: str) -> list[float]:
+        self.texts.append(text)
+        return self.vector
+
+
+class FlakyEmbedder(CountingEmbedder):
+    """Fails `failures` times with `error`, then answers."""
+
+    def __init__(self, error: BaseException, failures: int) -> None:
+        super().__init__()
+        self.error = error
+        self.failures = failures
+
+    async def aembed_query(self, text: str) -> list[float]:
+        if self.failures > 0:
+            self.failures -= 1
+            self.texts.append(text)
+            raise self.error
+        return await super().aembed_query(text)
+
+
+class ServerOverloadedError(Exception):
+    code = 503
+
+
+class BadRequestError(Exception):
+    code = 400
+
+
+async def test_a_repeated_query_embedding_is_replayed_from_disk(tmp_path: Path) -> None:
+    inner = CountingEmbedder([0.6, 0.8])
+
+    first = await DiskCachedEmbedder(inner, cache_dir=tmp_path, model="e")("pin trâu")
+    # A new wrapper = a new process: the cache is on disk, not in memory.
+    second = await DiskCachedEmbedder(inner, cache_dir=tmp_path, model="e")("pin trâu")
+
+    assert inner.texts == ["pin trâu"]  # the API was hit once
+    assert first == second == [0.6, 0.8]
+
+
+async def test_the_embedder_cache_is_usable_as_a_query_embedder(tmp_path: Path) -> None:
+    # DynamicFewShot only knows the QueryEmbedder protocol: `aembed_query(text)`.
+    cached = DiskCachedEmbedder(CountingEmbedder(), cache_dir=tmp_path, model="e")
+
+    assert await cached.aembed_query("pin trâu") == [0.6, 0.8]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (("e", "pin trâu"), ("e", "pin yếu")),  # another review
+        (("e", "pin trâu"), ("other", "pin trâu")),  # another embedding model
+        (("e", "pin trâu"), ("e", "pin trau")),  # the exact text sent, not a normalized one
+    ],
+)
+async def test_the_query_text_and_the_model_are_the_embedding_key(
+    tmp_path: Path, first: tuple[str, str], second: tuple[str, str]
+) -> None:
+    inner = CountingEmbedder()
+
+    for model, text in (first, second):
+        await DiskCachedEmbedder(inner, cache_dir=tmp_path, model=model)(text)
+
+    assert len(inner.texts) == 2
+
+
+async def test_embedding_errors_are_not_cached(tmp_path: Path) -> None:
+    inner = FlakyEmbedder(ServerOverloadedError("overloaded"), failures=1)
+    cached = DiskCachedEmbedder(inner, cache_dir=tmp_path, model="e")
+
+    with pytest.raises(ServerOverloadedError):
+        await cached("x")
+
+    assert _files(tmp_path, "*.json") == []
+    assert await cached("x") == [0.6, 0.8]  # the next run asks the API again
+
+
+async def test_embedding_cache_entries_hold_no_review_text(tmp_path: Path) -> None:
+    # evals/.cache is gitignored, but the file name and body still must not need the text.
+    await DiskCachedEmbedder(CountingEmbedder(), cache_dir=tmp_path, model="e")("pin trâu")
+
+    [entry] = _files(tmp_path, "*.json")
+    assert "pin" not in entry.name
+    assert "pin" not in entry.read_text(encoding="utf-8")
+    assert _files(tmp_path, "*.part") == []
+
+
+async def test_a_corrupted_embedding_entry_fails_loudly(tmp_path: Path) -> None:
+    cached = DiskCachedEmbedder(CountingEmbedder(), cache_dir=tmp_path, model="e")
+    await cached("x")
+    [entry] = _files(tmp_path, "*.json")
+    entry.write_text('{"format": 1, "model": "e", "vector": "oops"}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match=entry.name):
+        await cached("x")
+
+
+async def test_query_embeddings_are_spaced_start_to_start() -> None:
+    clock = FakeClock()
+    throttled = ThrottledEmbedder(
+        CountingEmbedder(), min_interval_s=0.7, clock=clock, sleep=clock.sleep
+    )
+
+    await throttled("a")  # first call: no wait
+    clock.now += 0.2
+    await throttled("b")  # waits the remaining 0.5 s
+    clock.now += 5.0
+    await throttled("c")  # no wait
+
+    assert clock.slept == [pytest.approx(0.5)]
+
+
+async def test_a_transient_embedding_error_is_retried() -> None:
+    clock = FakeClock()
+    inner = FlakyEmbedder(ServerOverloadedError("overloaded"), failures=2)
+    retrying = RetryingEmbedder(inner, max_attempts=3, sleep=clock.sleep)
+
+    assert await retrying("x") == [0.6, 0.8]
+    assert inner.texts == ["x", "x", "x"]
+    assert len(clock.slept) == 2  # one backoff wait before each retry
+
+
+async def test_embedding_retries_stop_after_max_attempts() -> None:
+    clock = FakeClock()
+    inner = FlakyEmbedder(ServerOverloadedError("overloaded"), failures=5)
+
+    with pytest.raises(ServerOverloadedError):
+        await RetryingEmbedder(inner, max_attempts=3, sleep=clock.sleep)("x")
+
+    assert len(inner.texts) == 3
+
+
+async def test_a_permanent_embedding_error_is_not_retried() -> None:
+    # A 400 fails the same way every time: retrying would only burn the daily quota.
+    clock = FakeClock()
+    inner = FlakyEmbedder(BadRequestError("bad input"), failures=1)
+
+    with pytest.raises(BadRequestError):
+        await RetryingEmbedder(inner, max_attempts=3, sleep=clock.sleep)("x")
+
+    assert inner.texts == ["x"]
     assert clock.slept == []

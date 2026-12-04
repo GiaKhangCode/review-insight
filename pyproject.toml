@@ -13,6 +13,7 @@ dependencies = [
     "langchain-core>=1.8.4",
     "langchain-google-genai>=4.5.2",
     "langfuse>=5.2.0",
+    "numpy>=2.4.6",
     "pydantic-settings>=2.16.3",
     "pyyaml>=6.0.4",
     "tenacity>=9.1.4",
