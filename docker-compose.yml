@@ -1,0 +1,30 @@
+# Local development services. The api service is added with the Dockerfile (T21).
+#   docker compose up -d db        start Postgres, then: uv run alembic upgrade head
+#   docker compose down            stop it (data is kept in the named volume)
+#   docker compose down -v         stop it and delete the data
+# Credentials are for this local container only; they match LOCAL_DATABASE_URL in
+# src/review_insight/config.py, so local dev needs no DATABASE_URL.
+
+services:
+  db:
+    # Same major version as the Supabase project (PostgreSQL 17.12, checked in T11).
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: review
+      POSTGRES_PASSWORD: review
+      POSTGRES_DB: review_insight
+    ports:
+      # Host port 5433, not 5432: another local Postgres often holds 5432. Bound to
+      # localhost only: the dev database is not reachable from the network.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # "Healthy" = accepting connections on the app database, not just "container up".
+      test: ["CMD-SHELL", "pg_isready -U review -d review_insight"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  pgdata:
