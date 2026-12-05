@@ -1,11 +1,11 @@
-"""Settings (12-factor config): LLM settings added in T7."""
+"""Settings (12-factor config): LLM (T7), Langfuse (T9) and database (T11) settings."""
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from review_insight.config import Settings
 
-LLM_VARS = (
+ENV_VARS = (
     "GOOGLE_API_KEY",
     "PRIMARY_MODEL",
     "FALLBACK_MODEL",
@@ -15,13 +15,14 @@ LLM_VARS = (
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_HOST",
     "PROMPT_LABEL",
+    "DATABASE_URL",
 )
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # Isolate from the developer's shell; `_env_file=None` below isolates from `.env`.
-    for name in LLM_VARS:
+    for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -117,3 +118,63 @@ def test_half_a_langfuse_config_is_rejected(monkeypatch: pytest.MonkeyPatch, onl
 def test_prompt_label_must_be_a_simple_name(label: str) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, prompt_label=label)
+
+
+# --- Database (T11) ----------------------------------------------------------------------
+
+LOCAL_URL = "postgresql+asyncpg://review:review@127.0.0.1:5433/review_insight"
+REMOTE_URL = "postgresql+asyncpg://user.ref:db-password@pooler.example.com:5432/postgres"
+
+
+def test_the_database_defaults_to_the_local_compose_postgres() -> None:
+    # `docker compose up db` and the default agree, so local dev needs no DATABASE_URL.
+    settings = Settings(_env_file=None)
+
+    assert settings.database_url.get_secret_value() == LOCAL_URL
+
+
+def test_the_database_password_never_appears_in_repr_or_dumps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The URL embeds the password: it is a secret like the API keys.
+    monkeypatch.setenv("DATABASE_URL", REMOTE_URL)
+
+    settings = Settings(_env_file=None)
+
+    assert "db-password" not in repr(settings)
+    assert "db-password" not in str(settings.model_dump())
+    assert settings.database_url.get_secret_value() == REMOTE_URL
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # What Supabase's dashboard shows: a sync driver URL. It must name asyncpg.
+        "postgresql://user:pw@pooler.example.com:5432/postgres",
+        "postgres://user:pw@pooler.example.com:5432/postgres",
+        "postgresql+psycopg://user:pw@pooler.example.com:5432/postgres",
+        "sqlite+aiosqlite:///local.db",
+    ],
+)
+def test_the_database_url_must_use_the_asyncpg_driver(url: str) -> None:
+    with pytest.raises(ValidationError, match=r"postgresql\+asyncpg://") as excinfo:
+        Settings(_env_file=None, database_url=url)
+
+    assert "pw@" not in str(excinfo.value)  # the error must not leak the password
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_production_refuses_a_local_database(host: str) -> None:
+    # A deployed container has no Postgres on localhost: fail at startup, not per request.
+    url = f"postgresql+asyncpg://review:review@{host}:5432/review_insight"
+
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        Settings(_env_file=None, app_env="production", google_api_key="k", database_url=url)
+
+
+def test_production_accepts_a_remote_database() -> None:
+    settings = Settings(
+        _env_file=None, app_env="production", google_api_key="k", database_url=REMOTE_URL
+    )
+
+    assert settings.database_url.get_secret_value() == REMOTE_URL

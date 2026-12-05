@@ -8,12 +8,20 @@ DATABASE_URL in T11, ...).
 
 from functools import lru_cache
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnv = Literal["local", "ci", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+
+# The docker compose `db` service (T11): local dev needs no DATABASE_URL. 127.0.0.1, not
+# localhost: Windows tries IPv6 (::1) first, and compose only listens on IPv4, which costs a
+# 2 s timeout per new connection.
+LOCAL_DATABASE_URL = "postgresql+asyncpg://review:review@127.0.0.1:5433/review_insight"
+_ASYNC_DRIVER = "postgresql+asyncpg"
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class Settings(BaseSettings):
@@ -27,6 +35,8 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",  # .env holds keys for later tasks; don't fail on them yet
+        # Validation errors must not echo inputs: DATABASE_URL embeds a password.
+        hide_input_in_errors=True,
     )
 
     app_env: AppEnv = "local"
@@ -48,16 +58,43 @@ class Settings(BaseSettings):
     # Which Langfuse prompt label to serve; must match a label exactly (case-sensitive).
     prompt_label: str = Field(default="production", pattern=r"^[a-z0-9_-]+$")
 
+    # --- Database (T11) ---
+    # A secret: the URL embeds the password. Supabase: use the session pooler URL.
+    database_url: SecretStr = SecretStr(LOCAL_DATABASE_URL)
+
     @field_validator("google_api_key", "langfuse_public_key", "langfuse_secret_key", mode="before")
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
         # `.env.example` ships `GOOGLE_API_KEY=`; an empty value is not a key.
         return None if isinstance(value, str) and not value.strip() else value
 
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_uses_asyncpg(cls, value: SecretStr) -> SecretStr:
+        # Dashboards (Supabase included) show `postgresql://`, which makes SQLAlchemy look
+        # for a sync driver and fail on the first connection with an unclear error.
+        scheme = value.get_secret_value().split("://", 1)[0]
+        if scheme != _ASYNC_DRIVER:
+            raise ValueError(
+                f"DATABASE_URL must start with {_ASYNC_DRIVER}://, got {scheme}:// "
+                "(replace the scheme of the URL your provider shows)"
+            )
+        return value
+
     @model_validator(mode="after")
     def _production_needs_a_key(self) -> Self:
         if self.app_env == "production" and self.google_api_key is None:
             raise ValueError("GOOGLE_API_KEY must be set when APP_ENV=production")
+        return self
+
+    @model_validator(mode="after")
+    def _production_needs_a_remote_database(self) -> Self:
+        host = urlsplit(self.database_url.get_secret_value()).hostname
+        if self.app_env == "production" and host in _LOCAL_HOSTS:
+            raise ValueError(
+                "DATABASE_URL points to localhost, but APP_ENV=production: "
+                "set it to the managed Postgres (Supabase session pooler)"
+            )
         return self
 
     @model_validator(mode="after")
