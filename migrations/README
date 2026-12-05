@@ -1,0 +1,10 @@
+Alembic migrations (async template). The database URL comes from DATABASE_URL via Settings.
+
+  uv run alembic upgrade head                            apply all migrations
+  uv run alembic revision --autogenerate -m "message"    after changing db/models.py; read
+                                                         the generated file before committing
+  uv run alembic check                                   fails if models and migrations differ
+
+Autogenerate does not see row level security: a new table needs
+`op.execute("ALTER TABLE <name> ENABLE ROW LEVEL SECURITY")` in its migration
+(tests/integration/test_migrations.py fails otherwise).

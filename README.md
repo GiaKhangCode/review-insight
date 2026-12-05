@@ -24,8 +24,14 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.11.
 ```bash
 uv sync                      # create .venv and install dev tools
 uv run pre-commit install    # enable git hooks (lint, format, secret scan)
-uv run pytest
+docker compose up -d --wait db   # local Postgres 17 on 127.0.0.1:5433
+uv run alembic upgrade head      # create the tables
+uv run pytest                    # unit + integration tests
 ```
+
+Integration tests (`tests/integration/`) run against their own `review_insight_test`
+database on the same container and are skipped when Postgres is not running. In CI they
+always run, against a Postgres service container.
 
 ## Data
 

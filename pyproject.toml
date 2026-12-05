@@ -9,6 +9,8 @@ requires-python = ">=3.11"
 # Runtime dependencies are added task by task with `uv add <pkg>`,
 # so every dependency in this list has a reason traceable to a commit.
 dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
     "fastapi>=0.165.0",
     "langchain-core>=1.8.4",
     "langchain-google-genai>=4.5.2",
@@ -16,6 +18,7 @@ dependencies = [
     "numpy>=2.4.6",
     "pydantic-settings>=2.16.3",
     "pyyaml>=6.0.4",
+    "sqlalchemy[asyncio]>=2.1.9",
     "tenacity>=9.1.4",
     "uvicorn[standard]>=0.54.0",
 ]
@@ -71,6 +74,9 @@ known-first-party = ["review_insight", "evals", "scripts"]
 # `assert` is how pytest works; it is only banned in application code.
 # Tests use fake credentials ("sk-lf-test"); real secrets are caught by gitleaks instead.
 "tests/**" = ["S101", "S105", "S106"]
+# Generated migrations: SQL literals (CHECK ... IN (...)) are kept on one line as Alembic
+# writes them, so a regenerated migration diffs cleanly.
+"migrations/versions/**" = ["E501"]
 
 # ---------------------------------------------------------------------------
 # Mypy: static type checking, strict on application code

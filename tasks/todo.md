@@ -109,11 +109,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
 
 ## Phase 3: Serve
 
-- [ ] **T11: Database layer** (M) · deps: T2
+- [x] **T11: Database layer** (M) · deps: T2
   - Acceptance: SQLAlchemy async models for the 4 tables in SPEC §4.3 · Alembic initial migration · `docker-compose.yml` with a local `postgres` service · repository functions · works against Supabase (session pooler, or `statement_cache_size=0`)
   - Verify: `uv run alembic upgrade head` on local and Supabase · integration test inserts and reads back
   - Files: `src/review_insight/db/{models,session,repositories}.py`, `migrations/`, `docker-compose.yml`, `tests/integration/test_repositories.py`
   - 💡 schema design for LLM outputs (jsonb + flattened table)
+  - Result (2026-12-05): 4 tables plus `analyses.fewshot` in the cache key, CHECKs from the domain enums, cascading FKs, named constraints; 2 migrations (schema, then RLS on every table so Supabase's Data API exposes nothing). Applied on local Postgres 17 (compose, port 5433) and on Supabase (PostgreSQL 17.12, session pooler): `alembic check` clean, owner reads/writes, `anon` sees 0 rows. Repositories use `ON CONFLICT DO NOTHING` and atomic counters; 23 integration tests (concurrency included) run in CI against a Postgres service container.
 
 - [ ] **T12: API foundation** (S) · deps: T11
   - Acceptance: `X-API-Key` auth dependency · request-id middleware (`X-Request-ID`) · error envelope and exception handlers mapping to SPEC §5 codes · `/readyz` checks the DB
