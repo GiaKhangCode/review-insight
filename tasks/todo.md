@@ -105,8 +105,10 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Result (2026-12-05): configs 3–6 run on dev_100 (prompt v3, examples as labels only). Pair F1: zero-shot v2 0.783 / 0.809, static 0.787 / 0.804, **dynamic 0.820 / 0.830** (3.1 / 3.5); accepted after repair 100% for both dynamic runs, evidence grounding 1.0. Static examples are within noise of zero-shot; dynamic examples help both models. Cost per 1k: dynamic 0.62 (3.1) and 0.83 (3.5), about +25% over zero-shot. Train embeddings: 7,786 x 3,072, re-embedded on the paid tier in 197 s (~$0.09) after a checkpoint lost to an out-of-memory save; the checkpoint is now one atomic file per batch. The 3.5 macro F1 dip comes from STORAGE (support 2).
 
 ### ✅ Checkpoint B
-- [ ] All 7 configs run on `dev_100` without crashing; traces in Langfuse
-- [ ] Review with you: pick the default config for API development
+- [x] All 7 configs run on `dev_100` without crashing; traces in Langfuse
+- [x] Review with you: pick the default config for API development
+  - Decision (2026-12-05): **dynamic few-shot, primary `gemini-3.1-flash-lite`, fallback `gemini-3.5-flash-lite`**. On `dev_100` the §7.3 rule would pick dynamic 3.5 (pair F1 0.830 vs 0.820), but the gap is within noise on 100 reviews and 3.1 is ~25% cheaper ($0.62 vs $0.83 per 1k). This is the development default only: the production config is still chosen by the §7.3 rule on `test_500` in T19.
+  - The few-shot pool (train text, labels, vectors) is served from a private Supabase table loaded at startup, never from git or the image (UIT-ViSFD is not redistributed): task T13b.
 
 ## Phase 3: Serve
 
@@ -128,6 +130,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Verify: integration test with a fake analyzer and real Postgres · manual `curl` against real Gemini
   - Files: `src/review_insight/api/analyze.py`, `services/analysis_service.py`, `tests/integration/test_analyze.py`
   - Result (2026-12-05): zero-shot only for now (`FEWSHOT_STRATEGY=none`; static/dynamic need train reviews that are not deployed, decided after Checkpoint B). `AnalysisService` runs the model first and writes review, analysis and aspects in one transaction only for an accepted answer, then commits explicitly; the answer comes from storage, trace id and latency from the request. `services/factory.py` is the composition root: prompt by `PROMPT_LABEL` with local v2 fallback (startup refuses a few-shot prompt), `FallbackCall(Traced(Retry(primary)), Traced(Retry(fallback)))`, one Langfuse span per review. Without `GOOGLE_API_KEY` the app starts and `/v1/analyze` answers 503. Verified with curl against real Gemini and Langfuse: SPEC-shaped answer with 4 aspects in 2.9 s, `X-Trace-ID`, rows stored. Fixed `PromptRegistry` so the real Langfuse client satisfies it under mypy.
+
+- [ ] **T13b: Dynamic few-shot in the API** (M) · deps: T13, Checkpoint B
+  - Acceptance: table `fewshot_examples` (index, text, labels, vector; RLS on) with its migration · `scripts/upload_fewshot_pool.py` fills it from the local dataset and `train.npz` · the app loads the pool into memory at startup · `FEWSHOT_STRATEGY=dynamic` accepted (static too) · if the query embedding fails, the request degrades to static examples and is stored with `fewshot="static"` · Langfuse `production` label moved to prompt v3 · `docs/DATA_CARD.md` §5 updated (where review text goes)
+  - Verify: integration test with a fake embedder and real Postgres · degrade-to-static test · cold-start load time of the pool measured (decide float16 or fewer dimensions only if it is too slow) · manual curl against real Gemini
+  - Files: `src/review_insight/db/{models,repositories}.py`, `migrations/`, `scripts/upload_fewshot_pool.py`, `services/factory.py`, `config.py`
 
 - [ ] **T14: Exact-match cache** (S) · deps: T13
   - Acceptance: key `(sha256(normalized text), model, prompt_version)` · a hit returns the stored result with `cached: true` and no LLM call
@@ -168,6 +175,7 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Verify: re-running uses the response cache (0 new API calls) · results JSON committed
   - Files: `evals/{run,select}.py`, `evals/results/*.json`, `evals/baseline.json`
   - 💡 controlled experiments, pre-registered decision rules
+  - Notes from Checkpoint B: (1) eval latency must include example selection (the query embedding), which it does not today; (2) re-run all 7 configs on the paid tier: the zero-shot and static latencies on `dev_100` were measured on the congested free tier, the dynamic ones on the paid tier, so they are not comparable.
 
 - [ ] **T20: Evaluation report** (S) · deps: T19 · 🧑 you write the error analysis
   - Acceptance: `evals/report.py` generates the tables in `evals/REPORT.md` (comparison, per-aspect, confusion matrices, cost/latency) · you write 10+ annotated error examples and the conclusion · comparison with the paper's Bi-LSTM numbers
