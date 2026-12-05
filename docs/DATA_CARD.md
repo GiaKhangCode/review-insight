@@ -101,7 +101,7 @@ The star distribution of `test_500` matches the test split within 0.1 percentage
 
 ## 5. Where review text is sent
 
-The raw files stay in `data/raw/` (gitignored). Review text leaves the machine in three places,
+The raw files stay in `data/raw/` (gitignored). Review text leaves the machine in four places,
 all private to this project and all within research use:
 
 | Destination | What | Why |
@@ -109,6 +109,11 @@ all private to this project and all within research use:
 | Google Gemini API | Each review sent for analysis | The task itself. On the free tier, Google may use prompts to improve its products (see `docs/GEMINI.md`) |
 | `evals/.cache/` (local, gitignored) | Model responses, which can echo review text | Re-running evals for free |
 | Langfuse Cloud (private project) | Traces of real model calls; datasets `visfd-<split>` with the review and its gold labels | Tracing, prompt management, dataset runs (T9) |
+| Supabase Postgres (private, RLS on every table) | Table `fewshot_examples`: the train split (text, stars, labels) with its embeddings, uploaded by `scripts/upload_fewshot_pool.py` | The few-shot example pool the API loads at startup (T13b). Never in git or the Docker image |
+
+Train reviews shown as few-shot examples only go into prompts sent to Gemini. They cannot come
+back in an API response: the only free text in a response is `evidence`, which must be a
+substring of the request's own review (grounding check).
 
 Rules: Langfuse datasets and traces are never made public (no public trace links, no shared
 datasets); the git repository never contains review text, only indices and aggregate metrics.
