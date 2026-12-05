@@ -184,6 +184,7 @@ Response `200`:
 }
 ```
 Validation: `text` is 1–2,000 characters after trimming; `evidence` must be a substring of the input (checked server-side; failures trigger a repair retry).
+`source` defaults to `"api"` (1–50 characters), `product_id` is optional (up to 100); unknown fields are rejected. The response carries `X-Trace-ID` when Langfuse tracing is on. The review is stored only when the analysis is accepted: a 502 or 503 stores nothing. `meta.model` is the model that produced the stored answer (the fallback, if it was used); `meta.latency_ms` is this request's model time. Until the few-shot strategy is chosen (Checkpoint B), the API serves zero-shot only (`FEWSHOT_STRATEGY=none`), and refuses to start if `PROMPT_LABEL` points at a few-shot prompt (T13).
 
 ### `POST /v1/batch` → `202 { "job_id": "…" }`; `GET /v1/batch/{job_id}` → status, counts, and a results URL when done
 Concurrency is bounded by an `asyncio.Semaphore` (`BATCH_CONCURRENCY`, default 5). Jobs run in-process. **Known limitation:** jobs in progress are lost on restart and marked `failed` at startup. This is documented, not hidden.
@@ -206,6 +207,8 @@ JSON body `{ "error": { "code": "...", "message": "...", "request_id": "..." } }
 | 503 | `not_ready` | `/readyz` only: the database does not answer (T12) |
 
 Every error, including FastAPI validation and Starlette routing errors, uses this envelope.
+A body that cannot be decoded at all (e.g. invalid UTF-8) is `400` with code `invalid_input`;
+a decodable body that fails validation is `422`.
 Messages never echo request values, model output or exception details; those go to the
 logs, which carry the same `request_id` (also returned as `X-Request-ID`). A caller's own
 `X-Request-ID` is kept if it matches `[A-Za-z0-9._-]{1,128}`, otherwise a new one is

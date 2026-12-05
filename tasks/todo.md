@@ -122,10 +122,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Files: `src/review_insight/api/{deps,errors,middleware,health}.py`, `tests/unit/test_api_errors.py`
   - Result (2026-12-05): one error envelope for every error (our `ApiError`, validation, routing, LLM errors, unhandled 500), with 4 codes added to SPEC §5 (`not_found`, `method_not_allowed`, `internal_error`, `not_ready`); no request values, model output or exception text reach clients. Pure-ASGI request-id middleware (safe caller ids kept, others replaced), a ContextVar log filter stamping the id on every log line, one access line per request without the query string (uvicorn's own access log silenced). `X-API-Key` with constant-time comparison, several keys, fail closed; production needs 32+ character keys. Per-request session that never commits (services commit before answering). `/readyz` pings the DB with a 3 s timeout; `/healthz` stays DB-free. Smoke-tested with uvicorn and curl.
 
-- [ ] **T13: `POST /v1/analyze` end to end** (M) · deps: T8, T9, T12
+- [x] **T13: `POST /v1/analyze` end to end** (M) · deps: T8, T9, T12
   - Acceptance: validates input (1–2,000 chars) → analyzer → persists review, analysis and aspects → response per SPEC §5, with `meta` and `X-Trace-ID`
   - Verify: integration test with a fake analyzer and real Postgres · manual `curl` against real Gemini
   - Files: `src/review_insight/api/analyze.py`, `services/analysis_service.py`, `tests/integration/test_analyze.py`
+  - Result (2026-12-05): zero-shot only for now (`FEWSHOT_STRATEGY=none`; static/dynamic need train reviews that are not deployed, decided after Checkpoint B). `AnalysisService` runs the model first and writes review, analysis and aspects in one transaction only for an accepted answer, then commits explicitly; the answer comes from storage, trace id and latency from the request. `services/factory.py` is the composition root: prompt by `PROMPT_LABEL` with local v2 fallback (startup refuses a few-shot prompt), `FallbackCall(Traced(Retry(primary)), Traced(Retry(fallback)))`, one Langfuse span per review. Without `GOOGLE_API_KEY` the app starts and `/v1/analyze` answers 503. Verified with curl against real Gemini and Langfuse: SPEC-shaped answer with 4 aspects in 2.9 s, `X-Trace-ID`, rows stored. Fixed `PromptRegistry` so the real Langfuse client satisfies it under mypy.
 
 - [ ] **T14: Exact-match cache** (S) · deps: T13
   - Acceptance: key `(sha256(normalized text), model, prompt_version)` · a hit returns the stored result with `cached: true` and no LLM call
