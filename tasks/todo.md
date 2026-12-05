@@ -136,11 +136,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Verify: integration test with a fake embedder and real Postgres · degrade-to-static test · cold-start load time of the pool measured (decide float16 or fewer dimensions only if it is too slow) · manual curl against real Gemini
   - Files: `src/review_insight/db/{models,repositories}.py`, `migrations/`, `scripts/upload_fewshot_pool.py`, `services/factory.py`, `config.py`
 
-- [ ] **T14: Exact-match cache** (S) · deps: T13
+- [x] **T14: Exact-match cache** (S) · deps: T13
   - Acceptance: key `(sha256(normalized text), model, prompt_version)` · a hit returns the stored result with `cached: true` and no LLM call
   - Verify: test asserts the fake analyzer is called once for two identical requests · server-side hit latency < 100 ms
   - Files: `services/analysis_service.py`, `db/repositories.py`, `tests/integration/test_cache.py`
   - 💡 caching and idempotency for LLM calls
+  - Result (2026-12-05): key = (hash of the normalized text, model, prompt_version, fewshot); only the primary model's answers are reused (a fallback answer is stored but the next identical request tries the primary again); failures are never cached. A hit returns `cached: true`, `latency_ms: 0` and no `X-Trace-ID`. Two concurrent identical misses still store one review and one analysis (tested with a gate that holds both requests in the model call). Measured against real Gemini: miss 1.45 s, hits 19 and 22 ms end to end.
 
 - [ ] **T15: Batch jobs** (M) · deps: T14
   - Acceptance: `POST /v1/batch` (≤1,000 items) → 202 + `job_id` · background processing bounded by `BATCH_CONCURRENCY` · per-item failure does not fail the job · `GET /v1/batch/{id}` shows status and counts · on startup, `running` jobs are marked `failed`
