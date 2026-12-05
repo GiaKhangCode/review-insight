@@ -154,6 +154,41 @@ def test_the_index_round_trips_through_an_npz_file(tmp_path: Path) -> None:
     np.testing.assert_allclose(loaded.vectors, index.vectors)
 
 
+def test_a_failed_save_keeps_the_previous_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The 2026-12-05 incident: a MemoryError while writing overwrote a good checkpoint in
+    # place. A save must write a temporary file and swap it in only once it is complete.
+    path = tmp_path / "train.npz"
+    _index({10: [1.0, 0.0]}).save(path)
+    before = path.read_bytes()
+
+    def write_half_then_fail(file: object, **arrays: object) -> None:
+        # Like numpy: accepts a path (opened for writing) or an open binary file.
+        if isinstance(file, (str, Path)):
+            with open(file, "wb") as handle:
+                handle.write(b"PK half a zip")
+        else:
+            file.write(b"PK half a zip")  # type: ignore[attr-defined]
+        raise MemoryError("Unable to allocate output buffer.")
+
+    monkeypatch.setattr(np, "savez_compressed", write_half_then_fail)
+    with pytest.raises(MemoryError):
+        _index({10: [0.0, 1.0], 11: [1.0, 0.0]}).save(path)
+
+    assert path.read_bytes() == before  # the old file is intact
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["train.npz"]  # no temp left over
+
+
+def test_a_save_replaces_an_existing_file(tmp_path: Path) -> None:
+    path = tmp_path / "train.npz"
+    _index({10: [1.0, 0.0]}).save(path)
+
+    _index({10: [0.0, 1.0], 11: [1.0, 0.0]}).save(path)
+
+    assert EmbeddingIndex.load(path).indices.tolist() == [10, 11]
+
+
 def test_the_index_rejects_a_zero_vector() -> None:
     # Cosine similarity is undefined for it: a failed embedding, not a real review.
     with pytest.raises(ValueError, match="zero"):

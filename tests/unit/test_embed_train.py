@@ -1,6 +1,7 @@
-"""scripts/embed_train.py: embed the train split once, within free-tier limits, resumably."""
+"""scripts/embed_train.py: embed the train split once, within rate limits, resumably."""
 
 from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,6 +9,8 @@ import pytest
 from review_insight.data.visfd import GoldReview
 from scripts.embed_train import (
     DailyQuotaExhaustedError,
+    PartsCheckpoint,
+    Vector,
     embed_reviews,
     estimate_tokens,
     is_daily_quota,
@@ -88,10 +91,10 @@ async def _embed(
     embedder: FakeEmbedder,
     time: FakeTime,
     *,
-    progress: dict[int, list[float]] | None = None,
-    checkpoints: list[int] | None = None,
+    progress: dict[int, Vector] | None = None,
+    checkpoints: list[list[int]] | None = None,
     **kwargs: float,
-) -> dict[int, list[float]]:
+) -> dict[int, Vector]:
     return await embed_reviews(
         reviews,
         embedder=embedder,
@@ -102,7 +105,9 @@ async def _embed(
         max_texts=int(kwargs.get("max_texts", 3)),
         max_tokens=int(kwargs.get("max_tokens", 10_000)),
         retry_wait_s=kwargs.get("retry_wait_s", 60.0),
-        on_batch=(lambda done: checkpoints.append(len(done))) if checkpoints is not None else None,
+        on_batch=(lambda batch: checkpoints.append(sorted(batch)))
+        if checkpoints is not None
+        else None,
         clock=time.clock,
         sleep=time.sleep,
     )
@@ -151,27 +156,36 @@ async def test_every_review_is_embedded_once_in_batches() -> None:
 
     assert sorted(done) == [r.index for r in REVIEWS]
     assert [len(batch) for batch in embedder.batches] == [3, 3, 1]
-    assert done[2] == [float(len(REVIEWS[1].text)), 1.0]
+    np.testing.assert_array_equal(done[2], [float(len(REVIEWS[1].text)), 1.0])
+
+
+async def test_vectors_are_kept_as_float32_arrays() -> None:
+    # 7,786 x 3,072 Python floats in lists took ~0.7 GB and ran the machine out of memory
+    # (2026-12-05); float32 arrays take a quarter of the raw float64 size, without overhead.
+    done = await _embed(REVIEWS[:2], FakeEmbedder(), FakeTime())
+
+    assert all(isinstance(v, np.ndarray) and v.dtype == np.float32 for v in done.values())
 
 
 async def test_already_embedded_reviews_are_skipped_on_resume() -> None:
     embedder, time = FakeEmbedder(), FakeTime()
-    progress = {1: [9.0, 9.0], 2: [9.0, 9.0]}
+    progress = {i: np.array([9.0, 9.0], dtype=np.float32) for i in (1, 2)}
 
     done = await _embed(REVIEWS, embedder, time, progress=progress)
 
     assert sorted(done) == [r.index for r in REVIEWS]
-    assert done[1] == [9.0, 9.0]  # kept, not re-embedded
+    np.testing.assert_array_equal(done[1], [9.0, 9.0])  # kept, not re-embedded
     assert sum(len(batch) for batch in embedder.batches) == 5
 
 
-async def test_progress_is_reported_after_every_batch() -> None:
-    # The caller saves a checkpoint each time, so a crash loses one batch at most.
-    checkpoints: list[int] = []
+async def test_each_new_batch_is_reported_on_its_own() -> None:
+    # The caller saves each batch as its own small file: a crash loses one batch at most,
+    # and no save ever rewrites (or can damage) the batches before it.
+    checkpoints: list[list[int]] = []
 
     await _embed(REVIEWS, FakeEmbedder(), FakeTime(), checkpoints=checkpoints)
 
-    assert checkpoints == [3, 6, 7]
+    assert checkpoints == [[1, 2, 3], [4, 5, 6], [7]]
 
 
 async def test_requests_are_paced_to_the_token_budget() -> None:
@@ -254,7 +268,7 @@ async def test_a_run_stops_after_the_limit_of_new_texts() -> None:
 
 
 async def test_the_limit_counts_only_texts_embedded_in_this_run() -> None:
-    progress = {1: [9.0, 9.0], 2: [9.0, 9.0]}
+    progress = {i: np.array([9.0, 9.0], dtype=np.float32) for i in (1, 2)}
 
     done = await _embed(REVIEWS, FakeEmbedder(), FakeTime(), progress=progress, limit=3)
 
@@ -277,12 +291,12 @@ def test_daily_quota_errors_are_told_apart(error: BaseException, expected: bool)
 async def test_the_daily_quota_stops_the_run_at_once_keeping_finished_batches() -> None:
     # Retrying every minute for the next 21 hours would be pointless.
     embedder = FakeEmbedder(fail_first=[_wrapped(PER_DAY)], fail_after=1)
-    time, checkpoints = FakeTime(), list[int]()
+    time, checkpoints = FakeTime(), list[list[int]]()
 
     with pytest.raises(DailyQuotaExhaustedError):
         await _embed(REVIEWS, embedder, time, checkpoints=checkpoints)
 
-    assert checkpoints == [3]  # the first batch was saved before the stop
+    assert checkpoints == [[1, 2, 3]]  # the first batch was saved before the stop
     # Only the pacing gap before batch 2 (a few ms at the test budgets), no 60 s retry wait.
     assert len(time.sleeps) == 1
     assert time.sleeps[0] < 1.0
@@ -302,9 +316,100 @@ async def test_a_per_minute_quota_error_is_still_retried() -> None:
 
 
 def test_the_index_is_sorted_by_review_index() -> None:
-    index = to_index({3: [0.0, 1.0], 1: [1.0, 0.0]}, model="gemini-embedding-2")
+    progress = {3: np.array([0.0, 1.0], np.float32), 1: np.array([1.0, 0.0], np.float32)}
+    index = to_index(progress, model="gemini-embedding-2")
 
     assert index.indices.tolist() == [1, 3]
     np.testing.assert_allclose(index.vectors, [[1.0, 0.0], [0.0, 1.0]])
     assert index.vectors.dtype == np.float32
     assert index.model == "gemini-embedding-2"
+
+
+# --- Checkpoint: one small file per batch ------------------------------------------------
+
+MODEL = "gemini-embedding-2"
+
+
+def _batch(*indices: int) -> dict[int, Vector]:
+    return {i: np.array([float(i), 1.0], dtype=np.float32) for i in indices}
+
+
+def test_a_fresh_checkpoint_is_empty(tmp_path: Path) -> None:
+    assert PartsCheckpoint(tmp_path / "train.parts", model=MODEL).load() == {}
+
+
+def test_batches_are_saved_as_separate_parts_and_loaded_together(tmp_path: Path) -> None:
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+
+    checkpoint.save(_batch(1, 2, 3))
+    checkpoint.save(_batch(4, 5))
+
+    files = sorted(p.name for p in (tmp_path / "train.parts").iterdir())
+    assert files == ["part_00001.npz", "part_00002.npz"]
+    loaded = PartsCheckpoint(tmp_path / "train.parts", model=MODEL).load()  # a new run
+    assert sorted(loaded) == [1, 2, 3, 4, 5]
+    np.testing.assert_array_equal(loaded[4], [4.0, 1.0])
+    assert all(v.dtype == np.float32 for v in loaded.values())
+
+
+def test_a_part_holds_only_its_own_batch(tmp_path: Path) -> None:
+    # Saving batch 2 must not rewrite batch 1: memory and disk work stay one batch wide.
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+    checkpoint.save(_batch(1, 2, 3))
+    first = (tmp_path / "train.parts" / "part_00001.npz").read_bytes()
+
+    checkpoint.save(_batch(4))
+
+    assert (tmp_path / "train.parts" / "part_00001.npz").read_bytes() == first
+
+
+def test_a_failed_save_loses_only_that_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The 2026-12-05 incident, replayed: running out of memory while saving.
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+    checkpoint.save(_batch(1, 2, 3))
+
+    def out_of_memory(file: object, **arrays: object) -> None:
+        raise MemoryError("Unable to allocate output buffer.")
+
+    monkeypatch.setattr(np, "savez_compressed", out_of_memory)
+    with pytest.raises(MemoryError):
+        checkpoint.save(_batch(4, 5))
+    monkeypatch.undo()
+
+    assert sorted(PartsCheckpoint(tmp_path / "train.parts", model=MODEL).load()) == [1, 2, 3]
+
+
+def test_leftover_temporary_files_are_ignored(tmp_path: Path) -> None:
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+    checkpoint.save(_batch(1))
+    (tmp_path / "train.parts" / "part_00002.npz.tmp").write_bytes(b"half a zip")
+
+    assert sorted(checkpoint.load()) == [1]
+
+
+def test_parts_from_another_model_are_refused(tmp_path: Path) -> None:
+    # Vectors of two models are not comparable: never mix them in one index.
+    PartsCheckpoint(tmp_path / "train.parts", model="text-embedding-004").save(_batch(1))
+
+    with pytest.raises(ValueError, match="text-embedding-004"):
+        PartsCheckpoint(tmp_path / "train.parts", model=MODEL).load()
+
+
+def test_a_review_in_two_parts_is_refused(tmp_path: Path) -> None:
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+    checkpoint.save(_batch(1, 2))
+    checkpoint.save(_batch(2, 3))
+
+    with pytest.raises(ValueError, match="2"):
+        checkpoint.load()
+
+
+def test_clearing_removes_the_parts(tmp_path: Path) -> None:
+    checkpoint = PartsCheckpoint(tmp_path / "train.parts", model=MODEL)
+    checkpoint.save(_batch(1))
+
+    checkpoint.clear()
+
+    assert not (tmp_path / "train.parts").exists()

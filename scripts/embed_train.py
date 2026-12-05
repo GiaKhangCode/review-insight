@@ -8,24 +8,29 @@ Output: data/embeddings/train.npz (review indices, float32 vectors, model name).
 under data/ (not committed) because it is derived from the dataset. Review text never goes
 into the file; the train CSV is still needed at runtime to show the examples.
 
-Free tier for gemini-embedding-2 (docs/GEMINI.md): 100 RPM, 30K TPM, 1K RPD, where every
-TEXT in a batch counts as one request. So 100 texts per minute and 1,000 texts per day:
-the 7,786 train reviews take ~9 daily runs. Each run embeds at most --daily-limit new texts
-(default 900, leaving room for query embeddings), paced under both the text and the token
-budget. A checkpoint (train.partial.npz) is written after every batch; the next run resumes
-from it. When the daily quota runs out anyway, the run stops at once, keeping the checkpoint.
+Rate limits for gemini-embedding-2 (docs/GEMINI.md) count every TEXT in a batch as one
+request. Free tier: 100 RPM, 30K TPM, 1K RPD, so the 7,786 train reviews take ~9 daily
+runs. Paid tier 1: 3K RPM, 1M TPM, no daily cap: one run, e.g.
+    uv run python scripts/embed_train.py --rpm 2500 --tpm 800000 --daily-limit 10000
+Each run embeds at most --daily-limit new texts, paced under both the text and the token
+budget. Every batch is saved as its own small file in data/embeddings/train.parts/
+(written atomically), so a crash, even out of memory, loses one batch at most and never
+damages the batches before it; the next run resumes from the parts. When the daily quota
+runs out, the run stops at once, keeping the parts.
 """
 
 import argparse
 import asyncio
 import math
+import shutil
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
 
 import numpy as np
+import numpy.typing as npt
 
 from review_insight.config import Settings
 from review_insight.data.visfd import GoldReview, load_split
@@ -39,6 +44,10 @@ EMBEDDING_MODEL = "gemini-embedding-2"
 
 # Measured on train with count_tokens: ~0.30 tokens per character. Rounded up on purpose.
 TOKENS_PER_CHAR = 0.35
+
+# One embedding. float32 arrays, never lists of Python floats: those take ~8x the memory
+# and ran the machine out of it on 2026-12-05.
+Vector = npt.NDArray[np.float32]
 
 
 class DocumentEmbedder(Protocol):
@@ -96,7 +105,7 @@ async def embed_reviews(
     reviews: Sequence[GoldReview],
     *,
     embedder: DocumentEmbedder,
-    progress: dict[int, list[float]],
+    progress: Mapping[int, Vector],
     tokens_per_minute: float,
     texts_per_minute: float,
     max_texts: int,
@@ -104,11 +113,13 @@ async def embed_reviews(
     retry_wait_s: float,
     limit: int | None = None,
     max_attempts: int = 5,
-    on_batch: Callable[[dict[int, list[float]]], None] | None = None,
+    on_batch: Callable[[dict[int, Vector]], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> dict[int, list[float]]:
+) -> dict[int, Vector]:
     """Embed up to `limit` reviews missing from `progress`; returns progress plus new vectors.
+
+    `on_batch` gets each new batch on its own (not the whole progress), to save it as one part.
 
     Pacing: a batch of N texts and T estimated tokens holds the next start back by
     max(N / texts_per_minute, T / tokens_per_minute) minutes, start to start, so both rates
@@ -142,38 +153,70 @@ async def embed_reviews(
         if len(vectors) != len(texts):
             # A mismatch would shift every vector onto the wrong review, silently.
             raise ValueError(f"got {len(vectors)} vectors for {len(texts)} texts")
-        done.update((review.index, vector) for review, vector in zip(batch, vectors, strict=True))
+        new = {
+            review.index: np.asarray(vector, dtype=np.float32)
+            for review, vector in zip(batch, vectors, strict=True)
+        }
+        done.update(new)
         batch_tokens = sum(estimate_tokens(text) for text in texts)
         minutes = max(len(texts) / texts_per_minute, batch_tokens / tokens_per_minute)
         next_start = started + minutes * 60
         if on_batch is not None:
-            on_batch(done)
+            on_batch(new)
     return done
 
 
-def to_index(progress: dict[int, list[float]], *, model: str) -> EmbeddingIndex:
+def to_index(progress: Mapping[int, Vector], *, model: str) -> EmbeddingIndex:
     order = sorted(progress)
     return EmbeddingIndex(
         indices=np.array(order, dtype=np.int64),
-        vectors=np.array([progress[i] for i in order], dtype=np.float32),
+        vectors=np.stack([progress[i] for i in order]).astype(np.float32, copy=False),
         model=model,
     )
 
 
-def _load_checkpoint(path: Path) -> dict[int, list[float]]:
-    if not path.exists():
-        return {}
-    index = EmbeddingIndex.load(path)
-    if index.model != EMBEDDING_MODEL:
-        sys.exit(f"{path} was built with {index.model}, not {EMBEDDING_MODEL}: delete it")
-    print(f"resuming from {path}: {len(index.indices)} reviews already embedded")
-    return dict(zip(index.indices.tolist(), index.vectors.tolist(), strict=True))
+class PartsCheckpoint:
+    """Progress saved as one small file per batch: part_00001.npz, part_00002.npz, ...
+
+    A save writes only the new batch (atomically, via EmbeddingIndex.save), so it never
+    rewrites, and cannot damage, the parts before it.
+    """
+
+    def __init__(self, directory: Path, *, model: str) -> None:
+        self.directory = directory
+        self.model = model
+
+    def _parts(self) -> list[Path]:
+        if not self.directory.exists():
+            return []
+        # Only finished parts: a leftover "*.npz.tmp" is an interrupted save.
+        return sorted(self.directory.glob("part_*.npz"))
+
+    def save(self, batch: Mapping[int, Vector]) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"part_{len(self._parts()) + 1:05d}.npz"
+        to_index(batch, model=self.model).save(path)
+
+    def load(self) -> dict[int, Vector]:
+        done: dict[int, Vector] = {}
+        for path in self._parts():
+            part = EmbeddingIndex.load(path)
+            if part.model != self.model:
+                raise ValueError(f"{path} holds {part.model} vectors, not {self.model}")
+            for index, vector in zip(part.indices.tolist(), part.vectors, strict=True):
+                if index in done:
+                    raise ValueError(f"review {index} is in two parts (last: {path})")
+                done[index] = vector
+        return done
+
+    def clear(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
 
 
-def _finish(progress: dict[int, list[float]], *, out: Path, checkpoint: Path) -> None:
+def _finish(progress: Mapping[int, Vector], *, out: Path, checkpoint: PartsCheckpoint) -> None:
     index = to_index(progress, model=EMBEDDING_MODEL)
-    index.save(out)
-    checkpoint.unlink(missing_ok=True)
+    index.save(out)  # atomic: the parts are only removed once this file is complete
+    checkpoint.clear()
     print(f"wrote {out}: {index.vectors.shape[0]} reviews x {index.vectors.shape[1]} dims")
 
 
@@ -193,10 +236,15 @@ def main() -> None:
 
     if args.out.exists() and not args.force:
         sys.exit(f"{args.out} already exists (embeddings are computed once); use --force")
-    checkpoint = args.out.with_suffix(".partial.npz")
+    checkpoint = PartsCheckpoint(args.out.with_suffix(".parts"), model=EMBEDDING_MODEL)
+    legacy = args.out.with_suffix(".partial.npz")
+    if legacy.exists():
+        print(f"ignoring {legacy} (the old single-file checkpoint): delete it when done")
 
     train = load_split("train", raw_dir=RAW_DIR)
-    progress = _load_checkpoint(checkpoint)
+    progress = checkpoint.load()
+    if progress:
+        print(f"resuming from {checkpoint.directory}: {len(progress)} reviews already embedded")
     todo = [review for review in train if review.index not in progress]
     if not todo:
         _finish(progress, out=args.out, checkpoint=checkpoint)
@@ -229,9 +277,13 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
 
-    def save_checkpoint(done: dict[int, list[float]]) -> None:
-        to_index(done, model=EMBEDDING_MODEL).save(checkpoint)
-        print(f"  {len(done)}/{len(train)} embedded ({time.monotonic() - started:.0f} s)")
+    saved = len(progress)
+
+    def save_checkpoint(batch: dict[int, Vector]) -> None:
+        nonlocal saved
+        checkpoint.save(batch)
+        saved += len(batch)
+        print(f"  {saved}/{len(train)} embedded ({time.monotonic() - started:.0f} s)")
 
     try:
         done = asyncio.run(
@@ -250,7 +302,7 @@ def main() -> None:
         )
     except DailyQuotaExhaustedError as exc:
         sys.exit(
-            f"daily quota used up ({exc}). Progress is saved in {checkpoint}: run again "
+            f"daily quota used up ({exc}). Progress is saved in {checkpoint.directory}: run again "
             "after the quota resets (midnight Pacific time)."
         )
 

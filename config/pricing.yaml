@@ -20,6 +20,6 @@ models:
     cached_input: 0.03
     output: 2.50 # includes thinking tokens
   gemini-embedding-2:
-    input: 0.20 # read from a page summary, not verbatim: re-verify in T8
+    input: 0.20 # verified verbatim 2026-12-05 (Standard; Batch API: 0.10)
     cached_input: 0.20 # no caching for embeddings; same as input
     output: 0.0 # embeddings have no output tokens

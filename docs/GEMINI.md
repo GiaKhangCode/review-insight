@@ -24,18 +24,30 @@ Source: <https://ai.google.dev/gemini-api/docs/pricing> (redirects to
 |---|---|---|
 | `gemini-3.1-flash-lite` | $0.25 | $1.50 |
 | `gemini-3.5-flash-lite` | $0.30 | $2.50 |
-| `gemini-embedding-2` | $0.20 | n/a |
+| `gemini-embedding-2` | $0.20 (Batch API: $0.10) | n/a |
 
 - Output dominates the cost: 3.5 costs about 1.7× as much as 3.1 per output token.
 - **Thinking tokens are billed as output.** Their count is recorded per call, so it can be
   limited if it turns out to drive cost.
-- The embedding price came from a part of the page that could only be read as a summary,
-  and has not been verified yet. No reported metric depends on it: the eval cost totals
-  count generation calls only.
-- **Reported costs use paid-tier prices even though the project runs on the free tier.**
-  The goal is the cost of running this in production, not the $0 we happen to pay.
+- The embedding price was verified verbatim on 2026-12-05. Embedding the whole train
+  split (~372K tokens) costs about $0.08.
+- **Reported costs use paid-tier prices**, also from before billing was enabled: the goal
+  is the cost of running this in production.
+- On the paid tier Google does not use prompts and responses to improve its products
+  ("Used to improve our products": free tier Yes, paid tier No).
 
-## 3. Rate limits (this project, Free tier, from AI Studio)
+## 3. Rate limits (this project, from AI Studio)
+
+**Billing was enabled on 2026-12-05 (paid tier 1).** Every Gemini call is billed from then
+on, evals included. Paid tier 1 limits:
+
+| Model | RPM | TPM | RPD |
+|---|---|---|---|
+| `gemini-3.1-flash-lite` | 4,000 | 4,000,000 | 150,000 |
+| `gemini-3.5-flash-lite` | 4,000 | 4,000,000 | 150,000 |
+| `gemini-embedding-2` | 3,000 | 1,000,000 | unlimited |
+
+Free tier limits, which shaped the code and the budget below:
 
 The docs state that limits "depend on a variety of factors (such as your usage tier) and can
 be viewed in Google AI Studio". They apply **per project** (not per key), each model has its
@@ -60,9 +72,16 @@ own quota, and RPD resets at **midnight Pacific time**.
   in one batch call: 100 texts per minute and 1,000 per day. Batching saves round trips,
   not quota. `scripts/embed_train.py` paces by texts and by estimated tokens, stops at the
   daily quota (a 429 whose `quotaId` contains `PerDay`) and resumes from a checkpoint.
-- Embedding the 7,786 train reviews took 8 days of quota. Every dynamic few-shot review
-  needs one more embedding (the query), so the API can serve at most ~1,000 dynamic
-  analyses a day on the free tier.
+- On the free tier, embedding the 7,786 train reviews takes ~8 days of quota, and every
+  dynamic few-shot review needs one more embedding (the query), so the API could serve at
+  most ~1,000 dynamic analyses a day. On paid tier 1 the whole split takes ~3 minutes:
+  `--rpm 2500 --tpm 800000 --daily-limit 10000`.
+- **Incident (2026-12-05):** on the last free-tier day, saving the single-file checkpoint
+  ran out of memory midway and overwrote it in place: 4,156 of 6,885 vectors were lost
+  (2,729 were recovered from the truncated file and later matched the re-embedded ones bit
+  for bit). Fixed: vectors are kept as float32 arrays, every batch is saved as its own part
+  file, and every save writes a temporary file then swaps it in atomically. The split was
+  then re-embedded on the paid tier in 197 s for ~$0.09.
 - A list of plain strings sent to the SDK in one `Content` comes back as **one** vector:
   each text must be its own `Content` (LangChain's `embed_documents` already does this).
 - `gemini-embedding-2` returns 3,072-dimension vectors that are already normalized, and

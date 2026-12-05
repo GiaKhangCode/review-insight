@@ -97,11 +97,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Result (2026-11-28): prompts v1 and v2 synced (Langfuse versions 1 and 2; `staging` and `production` on v2); a second sync created nothing; the production prompt fetched by label has the same fingerprint as `prompts/analyze_v2.yaml`. Dataset `visfd-dev_100` holds runs for the baseline and both zero-shot configs. Evals use the prompt file named in their config (reproducible from git), not the label; the API (T11) serves by label.
   - 💡 LLM observability, prompt versioning
 
-- [ ] **T10: Few-shot strategies** (M) · deps: T7
+- [x] **T10: Few-shot strategies** (M) · deps: T7
   - Acceptance: `StaticFewShot(k=5)` (hand-picked, covers all aspects) · `DynamicFewShot(k=5)` with train embeddings from `gemini-embedding-2` precomputed once to `data/embeddings/train.npz` and cosine top-k · strategy chosen by config · test examples are never in the pool
   - Verify: unit tests with fake embeddings (deterministic top-k) · dev_100 run for each strategy
   - Files: `src/review_insight/llm/fewshot.py`, `scripts/embed_train.py`, `tests/unit/test_fewshot.py`, `evals/configs/*`
   - 💡 in-context learning, embeddings, semantic similarity
+  - Result (2026-12-05): configs 3–6 run on dev_100 (prompt v3, examples as labels only). Pair F1: zero-shot v2 0.783 / 0.809, static 0.787 / 0.804, **dynamic 0.820 / 0.830** (3.1 / 3.5); accepted after repair 100% for both dynamic runs, evidence grounding 1.0. Static examples are within noise of zero-shot; dynamic examples help both models. Cost per 1k: dynamic 0.62 (3.1) and 0.83 (3.5), about +25% over zero-shot. Train embeddings: 7,786 x 3,072, re-embedded on the paid tier in 197 s (~$0.09) after a checkpoint lost to an out-of-memory save; the checkpoint is now one atomic file per batch. The 3.5 macro F1 dip comes from STORAGE (support 2).
 
 ### ✅ Checkpoint B
 - [ ] All 7 configs run on `dev_100` without crashing; traces in Langfuse
