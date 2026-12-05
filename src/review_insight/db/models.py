@@ -22,8 +22,10 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     MetaData,
     Numeric,
+    SmallInteger,
     Text,
     UniqueConstraint,
     func,
@@ -168,3 +170,31 @@ class BatchJob(Base):
     failed: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = _created_at()
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FewshotExample(Base):
+    """One train review of the few-shot pool (T13b), loaded into memory at startup.
+
+    UIT-ViSFD is not redistributed: the pool lives only in this private database (RLS on,
+    filled by scripts/upload_fewshot_pool.py), never in git or the image.
+    """
+
+    __tablename__ = "fewshot_examples"
+    __table_args__ = (
+        CheckConstraint("n_star BETWEEN 1 AND 5", name="n_star"),
+        CheckConstraint("review_index >= 0", name="review_index"),
+        # Whole float32 values only: a truncated vector is refused. mod(), not %: SQLAlchemy
+        # escapes % in literal SQL for some drivers.
+        CheckConstraint(
+            "octet_length(embedding) > 0 AND mod(octet_length(embedding), 4) = 0", name="embedding"
+        ),
+    )
+
+    # The train index, not a generated id: uploads are upserts by index.
+    review_index: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    text: Mapped[str] = mapped_column(Text)
+    n_star: Mapped[int] = mapped_column(SmallInteger)
+    labels: Mapped[list[list[str]]] = mapped_column(JSONB)  # [["BATTERY", "positive"], ...]
+    # float32 little-endian, as numpy writes it: read back with np.frombuffer, no parsing.
+    embedding: Mapped[bytes] = mapped_column(LargeBinary)
+    embedding_model: Mapped[str] = mapped_column(Text)

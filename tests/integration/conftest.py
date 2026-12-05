@@ -22,7 +22,7 @@ from review_insight.db.session import build_engine, build_session_factory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TEST_DATABASE_URL = "postgresql+asyncpg://review:review@127.0.0.1:5433/review_insight_test"
-TABLES = "reviews, analyses, analysis_aspects, batch_jobs"
+TABLES = "reviews, analyses, analysis_aspects, batch_jobs, fewshot_examples"
 
 
 def _test_database_url() -> str:
