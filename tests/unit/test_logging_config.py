@@ -77,14 +77,15 @@ def test_json_formatter_keeps_traceback_inside_the_json_line() -> None:
 
 @pytest.mark.usefixtures("restore_root_logger")
 def test_configure_logging_uses_json_outside_local() -> None:
-    # A valid production config needs a key (T7) and a remote database (T11); fake ones
-    # are enough to build Settings.
+    # A valid production config needs a key (T7), a remote database (T11) and strong API
+    # keys (T12); fake ones are enough to build Settings.
     configure_logging(
         Settings(
             app_env="production",
             log_level="WARNING",
             google_api_key="test-key",
             database_url="postgresql+asyncpg://u:p@db.example.com:5432/app",
+            api_keys="k" * 32,
         )
     )
 
