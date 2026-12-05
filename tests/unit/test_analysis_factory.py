@@ -1,9 +1,13 @@
 """Building the real analysis pipeline from Settings (composition root). No network calls."""
 
+import asyncio
+import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import BaseMessage, HumanMessage
@@ -11,13 +15,20 @@ from pydantic import SecretStr
 
 from review_insight.api.errors import ErrorEnvelope
 from review_insight.config import Settings
-from review_insight.domain.enums import Route, Urgency
+from review_insight.data.visfd import AspectLabel, GoldReview
+from review_insight.db.repositories import FewshotPool
+from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult
 from review_insight.llm.analyzer import RawCall
+from review_insight.llm.fewshot import EmbeddingIndex
 from review_insight.llm.pricing import TokenUsage
 from review_insight.llm.prompts import load_prompt_spec
 from review_insight.main import create_app
-from review_insight.services.factory import build_model_call, load_served_prompt
+from review_insight.services.factory import (
+    build_analyze,
+    build_model_call,
+    load_served_prompt,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KEY = "test-key-factory-" + "x" * 20
@@ -139,3 +150,139 @@ def test_with_a_gemini_key_the_real_pipeline_is_built_at_startup() -> None:
         service = client.app.state.analysis_service  # type: ignore[attr-defined]
 
     assert service is not None
+
+
+# --- Few-shot wiring (T13b) --------------------------------------------------------------
+
+# One train review per aspect (indices 0..9), on 2-D unit vectors spread over a quarter turn.
+POOL_REVIEWS = [
+    GoldReview(
+        split="train", index=i, text=f"ví dụ {aspect.value}", n_star=4, posted_at=None,
+        labels=frozenset({AspectLabel(aspect, Sentiment.POSITIVE)}),
+    )
+    for i, aspect in enumerate(Aspect)
+]  # fmt: skip
+POOL = FewshotPool(
+    reviews=POOL_REVIEWS,
+    index=EmbeddingIndex(
+        indices=np.arange(10, dtype=np.int64),
+        vectors=np.array(
+            [[math.cos(i * 0.15), math.sin(i * 0.15)] for i in range(10)], dtype=np.float32
+        ),
+        model="gemini-embedding-2",
+    ),
+)
+STATIC = "9,0,1,2,3,4,5,6,7,8"  # covers every aspect, in this order
+
+
+class FakeQueryEmbedder:
+    def __init__(self, answer: list[float] | Exception | None = None, delay: float = 0) -> None:
+        self.answer = answer if answer is not None else [1.0, 0.0]
+        self.delay = delay
+
+    async def aembed_query(self, text: str) -> list[float]:
+        await asyncio.sleep(self.delay)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _few_shot_settings(strategy: str) -> Settings:
+    return Settings(
+        app_env="ci", google_api_key="g-key", fewshot_strategy=strategy,
+        fewshot_static_indices=STATIC, fewshot_k=3,
+    )  # fmt: skip
+
+
+def _analyze(strategy: str, embedder: FakeQueryEmbedder | None = None, **kwargs: float):  # type: ignore[no-untyped-def]
+    return build_analyze(
+        _few_shot_settings(strategy),
+        langfuse=None,
+        pool=POOL if strategy != "none" else None,
+        embedder=embedder or FakeQueryEmbedder(),
+        make_call=lambda **_: FakeModelCall("gemini-3.1-flash-lite"),
+        **kwargs,
+    )
+
+
+def test_a_few_shot_strategy_needs_a_few_shot_prompt() -> None:
+    # The label still serves v2 (zero-shot) while FEWSHOT_STRATEGY=static: refuse to start.
+    with pytest.raises(ValueError, match=r"zero-shot.*FEWSHOT_STRATEGY=static"):
+        load_served_prompt(_few_shot_settings("static"), registry=FakeRegistry(version=2))
+
+
+@pytest.mark.parametrize(("strategy", "version"), [("none", 2), ("static", 3), ("dynamic", 3)])
+def test_without_langfuse_the_local_prompt_matches_the_strategy(
+    strategy: str, version: int
+) -> None:
+    prompt = load_served_prompt(_few_shot_settings(strategy), registry=None)
+
+    assert prompt.version == version
+
+
+async def test_zero_shot_shows_no_examples() -> None:
+    analysis, trace_id = await _analyze("none")("pin trâu")
+
+    assert (analysis.fewshot, analysis.examples, trace_id) == (None, (), None)
+
+
+async def test_static_shows_the_configured_examples_in_order() -> None:
+    analysis, _ = await _analyze("static")("pin trâu")
+
+    assert analysis.fewshot == "static"
+    assert analysis.examples == (9, 0, 1, 2, 3, 4, 5, 6, 7, 8)
+
+
+async def test_dynamic_shows_the_k_nearest_examples() -> None:
+    # Query [1, 0]: nearest are indices 0, 1, 2 (smallest angles), most similar last.
+    analysis, _ = await _analyze("dynamic")("pin trâu")
+
+    assert analysis.fewshot == "dynamic"
+    assert analysis.examples == (2, 1, 0)
+
+
+async def test_a_failed_query_embedding_degrades_to_static(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    analyze = _analyze("dynamic", FakeQueryEmbedder(TimeoutError("embedding timed out")))
+
+    with caplog.at_level(logging.WARNING):
+        analysis, _ = await analyze("pin trâu")
+
+    assert analysis.result is not None  # the request is still answered
+    assert analysis.fewshot == "static"  # and says how
+    assert analysis.examples == (9, 0, 1, 2, 3, 4, 5, 6, 7, 8)
+    assert "static" in caplog.text and "embedding timed out" in caplog.text
+
+
+async def test_a_slow_query_embedding_degrades_to_static(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The selection is on every dynamic request's path: it gets a short time budget.
+    analyze = _analyze("dynamic", FakeQueryEmbedder(delay=1.0), embed_timeout_s=0.05)
+
+    with caplog.at_level(logging.WARNING):
+        analysis, _ = await analyze("pin trâu")
+
+    assert analysis.fewshot == "static"
+    assert "TimeoutError" in caplog.text  # the log says why, even without a message
+
+
+async def test_a_configuration_error_is_not_hidden_by_the_fallback() -> None:
+    # A 3-D query against a 2-D pool means another embedding model: fail loudly.
+    analyze = _analyze("dynamic", FakeQueryEmbedder([1.0, 0.0, 0.0]))
+
+    with pytest.raises(ValueError, match="dimension"):
+        await analyze("pin trâu")
+
+
+@pytest.mark.parametrize("strategy", ["static", "dynamic"])
+def test_a_few_shot_strategy_without_a_pool_stops_the_app(strategy: str) -> None:
+    with pytest.raises(ValueError, match=r"upload_fewshot_pool\.py"):
+        build_analyze(
+            _few_shot_settings(strategy),
+            langfuse=None,
+            pool=None,
+            embedder=FakeQueryEmbedder(),
+            make_call=lambda **_: FakeModelCall("gemini-3.1-flash-lite"),
+        )

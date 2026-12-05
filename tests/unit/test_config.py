@@ -18,6 +18,9 @@ ENV_VARS = (
     "DATABASE_URL",
     "API_KEYS",
     "FEWSHOT_STRATEGY",
+    "FEWSHOT_K",
+    "FEWSHOT_STATIC_INDICES",
+    "EMBEDDING_MODEL",
 )
 
 
@@ -246,25 +249,52 @@ def test_short_api_keys_are_fine_outside_production() -> None:
     assert len(settings.api_keys) == 1
 
 
-# --- Few-shot strategy served by the API (T13) -------------------------------------------
+# --- Few-shot strategy served by the API (T13, T13b) -------------------------------------
+
+# Hand-picked in T10 (evals/configs/fewshot_static_*.yaml): cover every aspect.
+STATIC_INDICES = (4064, 4267, 221, 2976, 4441)
 
 
 def test_the_api_serves_zero_shot_by_default() -> None:
-    assert Settings(_env_file=None).fewshot_strategy == "none"
+    settings = Settings(_env_file=None)
+
+    assert settings.fewshot_strategy == "none"
+    assert settings.fewshot_k == 5
+    assert settings.fewshot_static_indices == STATIC_INDICES
+    assert settings.embedding_model == "gemini-embedding-2"
 
 
-@pytest.mark.parametrize("strategy", ["static", "dynamic"])
-def test_few_shot_strategies_are_refused_until_they_are_wired(
-    monkeypatch: pytest.MonkeyPatch, strategy: str
-) -> None:
-    # Known values, but the API cannot serve them yet: the train examples are not shipped
-    # (UIT-ViSFD is not redistributed). Fail at startup instead of serving another config.
+@pytest.mark.parametrize("strategy", ["none", "static", "dynamic"])
+def test_every_strategy_can_be_served(monkeypatch: pytest.MonkeyPatch, strategy: str) -> None:
+    # T13b: the example pool comes from the private database, so all three are served.
     monkeypatch.setenv("FEWSHOT_STRATEGY", strategy)
 
-    with pytest.raises(ValidationError, match=r"FEWSHOT_STRATEGY=none"):
-        Settings(_env_file=None)
+    assert Settings(_env_file=None).fewshot_strategy == strategy
 
 
 def test_an_unknown_strategy_is_refused() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, fewshot_strategy="random")
+
+
+def test_static_indices_are_a_comma_separated_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FEWSHOT_STATIC_INDICES", " 7, 3 ,12 ")
+
+    assert Settings(_env_file=None).fewshot_static_indices == (7, 3, 12)  # order kept
+
+
+@pytest.mark.parametrize("raw", ["", "1,1,2", "1,x", "-1"])
+def test_static_indices_must_be_distinct_non_negative_integers(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    # They are also the fallback when a dynamic selection fails, so there must be some.
+    monkeypatch.setenv("FEWSHOT_STATIC_INDICES", raw)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+@pytest.mark.parametrize("k", [0, 21])
+def test_k_is_a_sane_number_of_examples(k: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, fewshot_k=k)

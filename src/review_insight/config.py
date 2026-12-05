@@ -61,10 +61,14 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     # Which Langfuse prompt label to serve; must match a label exactly (case-sensitive).
     prompt_label: str = Field(default="production", pattern=r"^[a-z0-9_-]+$")
-    # How the API picks prompt examples (T13). Only "none" (zero-shot) is served for now:
-    # static and dynamic need train reviews, which a deployed image does not contain
-    # (UIT-ViSFD is not redistributed). Decided after Checkpoint B.
+    # How the API picks prompt examples (T13b). The example pool (train reviews and their
+    # embeddings) is loaded from the private database, never shipped in the image.
     fewshot_strategy: FewShotStrategy = "none"
+    fewshot_k: int = Field(default=5, ge=1, le=20)  # dynamic: nearest train reviews shown
+    # Static examples, in prompt order (hand-picked in T10 to cover every aspect). Also the
+    # fallback when a dynamic selection fails, so never empty.
+    fewshot_static_indices: Annotated[tuple[int, ...], NoDecode] = (4064, 4267, 221, 2976, 4441)
+    embedding_model: str = "gemini-embedding-2"  # must match the pool's vectors
 
     # --- Database (T11) ---
     # A secret: the URL embeds the password. Supabase: use the session pooler URL.
@@ -102,15 +106,22 @@ class Settings(BaseSettings):
             return tuple(key.strip() for key in value.split(",") if key.strip())
         return value
 
-    @field_validator("fewshot_strategy")
+    @field_validator("fewshot_static_indices", mode="before")
     @classmethod
-    def _only_zero_shot_is_served(cls, value: FewShotStrategy) -> FewShotStrategy:
-        if value != "none":
-            # Refuse rather than silently serving zero-shot under a few-shot setting.
-            raise ValueError(
-                f"FEWSHOT_STRATEGY={value} is not served by the API yet (the train examples "
-                "are not deployed); set FEWSHOT_STRATEGY=none"
-            )
+    def _split_static_indices(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("fewshot_static_indices")
+    @classmethod
+    def _static_indices_are_usable(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if not value:
+            raise ValueError("FEWSHOT_STATIC_INDICES must list at least one train index")
+        if len(set(value)) != len(value):
+            raise ValueError("FEWSHOT_STATIC_INDICES must not repeat an index")
+        if min(value) < 0:
+            raise ValueError("FEWSHOT_STATIC_INDICES must be non-negative")
         return value
 
     @model_validator(mode="after")
