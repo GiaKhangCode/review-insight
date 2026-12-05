@@ -15,6 +15,7 @@ for those fields.
 Leakage rules: the pool holds train reviews only, and a review is never its own example.
 """
 
+import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,7 +144,22 @@ class EmbeddingIndex:
             raise ValueError(f"zero vectors for reviews {zero_rows.tolist()}")
 
     def save(self, path: Path) -> None:
-        np.savez_compressed(path, indices=self.indices, vectors=self.vectors, model=self.model)
+        """Write atomically: a temporary file, flushed to disk, then swapped in.
+
+        os.replace is atomic on one volume, so `path` is always either the old file or the
+        complete new one. Writing in place once lost a good checkpoint to a MemoryError.
+        """
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            with tmp.open("wb") as file:  # a file object: numpy adds no ".npz" suffix
+                np.savez_compressed(
+                    file, indices=self.indices, vectors=self.vectors, model=self.model
+                )
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)  # only left over if something failed
 
     @classmethod
     def load(cls, path: Path) -> "EmbeddingIndex":
