@@ -199,7 +199,18 @@ JSON body `{ "error": { "code": "...", "message": "...", "request_id": "..." } }
 | 422 | `invalid_input` | Validation failed |
 | 429 | `rate_limited` | Client exceeded its quota |
 | 502 | `llm_invalid_output` | Schema still invalid after the repair retry |
-| 503 | `llm_unavailable` | Primary and fallback models both failed or timed out |
+| 503 | `llm_unavailable` | Primary and fallback models both failed or timed out (with `Retry-After`) |
+| 404 | `not_found` | Unknown route or resource (added in T12) |
+| 405 | `method_not_allowed` | Wrong HTTP method; the `Allow` header lists the right ones (T12) |
+| 500 | `internal_error` | Unhandled error; generic message, details only in the logs (T12) |
+| 503 | `not_ready` | `/readyz` only: the database does not answer (T12) |
+
+Every error, including FastAPI validation and Starlette routing errors, uses this envelope.
+Messages never echo request values, model output or exception details; those go to the
+logs, which carry the same `request_id` (also returned as `X-Request-ID`). A caller's own
+`X-Request-ID` is kept if it matches `[A-Za-z0-9._-]{1,128}`, otherwise a new one is
+generated. `API_KEYS` holds comma-separated keys (several, for rotation); with none
+configured every `/v1` request is refused, and production requires keys of 32+ characters.
 
 ---
 
