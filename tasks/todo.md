@@ -116,10 +116,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - 💡 schema design for LLM outputs (jsonb + flattened table)
   - Result (2026-12-05): 4 tables plus `analyses.fewshot` in the cache key, CHECKs from the domain enums, cascading FKs, named constraints; 2 migrations (schema, then RLS on every table so Supabase's Data API exposes nothing). Applied on local Postgres 17 (compose, port 5433) and on Supabase (PostgreSQL 17.12, session pooler): `alembic check` clean, owner reads/writes, `anon` sees 0 rows. Repositories use `ON CONFLICT DO NOTHING` and atomic counters; 23 integration tests (concurrency included) run in CI against a Postgres service container.
 
-- [ ] **T12: API foundation** (S) · deps: T11
+- [x] **T12: API foundation** (S) · deps: T11
   - Acceptance: `X-API-Key` auth dependency · request-id middleware (`X-Request-ID`) · error envelope and exception handlers mapping to SPEC §5 codes · `/readyz` checks the DB
   - Verify: tests for 401, 422 envelope, request-id echo and readyz when the DB is down
   - Files: `src/review_insight/api/{deps,errors,middleware,health}.py`, `tests/unit/test_api_errors.py`
+  - Result (2026-12-05): one error envelope for every error (our `ApiError`, validation, routing, LLM errors, unhandled 500), with 4 codes added to SPEC §5 (`not_found`, `method_not_allowed`, `internal_error`, `not_ready`); no request values, model output or exception text reach clients. Pure-ASGI request-id middleware (safe caller ids kept, others replaced), a ContextVar log filter stamping the id on every log line, one access line per request without the query string (uvicorn's own access log silenced). `X-API-Key` with constant-time comparison, several keys, fail closed; production needs 32+ character keys. Per-request session that never commits (services commit before answering). `/readyz` pings the DB with a 3 s timeout; `/healthz` stays DB-free. Smoke-tested with uvicorn and curl.
 
 - [ ] **T13: `POST /v1/analyze` end to end** (M) · deps: T8, T9, T12
   - Acceptance: validates input (1–2,000 chars) → analyzer → persists review, analysis and aspects → response per SPEC §5, with `meta` and `X-Trace-ID`

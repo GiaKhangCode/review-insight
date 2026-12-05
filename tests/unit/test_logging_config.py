@@ -9,7 +9,12 @@ from typing import Any
 import pytest
 
 from review_insight.config import Settings
-from review_insight.observability.logging_config import JsonFormatter, configure_logging
+from review_insight.observability.logging_config import (
+    JsonFormatter,
+    RequestIdFilter,
+    configure_logging,
+    request_id_var,
+)
 
 
 def _record(exc_info: Any = None, **extra: Any) -> logging.LogRecord:
@@ -77,14 +82,15 @@ def test_json_formatter_keeps_traceback_inside_the_json_line() -> None:
 
 @pytest.mark.usefixtures("restore_root_logger")
 def test_configure_logging_uses_json_outside_local() -> None:
-    # A valid production config needs a key (T7) and a remote database (T11); fake ones
-    # are enough to build Settings.
+    # A valid production config needs a key (T7), a remote database (T11) and strong API
+    # keys (T12); fake ones are enough to build Settings.
     configure_logging(
         Settings(
             app_env="production",
             log_level="WARNING",
             google_api_key="test-key",
             database_url="postgresql+asyncpg://u:p@db.example.com:5432/app",
+            api_keys="k" * 32,
         )
     )
 
@@ -101,3 +107,63 @@ def test_configure_logging_uses_plain_text_locally() -> None:
     root = logging.getLogger()
     assert root.level == logging.DEBUG
     assert not isinstance(root.handlers[0].formatter, JsonFormatter)
+
+
+# --- Request id on every log line (T12) --------------------------------------------------
+
+
+def test_the_filter_stamps_the_current_request_id() -> None:
+    # Code deep in the call stack (analyzer, repositories) logs without knowing the
+    # request: the id comes from the context of the request being served.
+    record = _record()
+    token = request_id_var.set("req-abc")
+    try:
+        assert RequestIdFilter().filter(record) is True  # stamps, never drops
+    finally:
+        request_id_var.reset(token)
+
+    assert getattr(record, "request_id", None) == "req-abc"
+
+
+def test_outside_a_request_the_filter_adds_nothing() -> None:
+    record = _record()
+
+    RequestIdFilter().filter(record)
+
+    assert not hasattr(record, "request_id")  # startup logs get no "request_id": null
+
+
+def test_an_explicit_request_id_extra_is_kept() -> None:
+    record = _record(request_id="from-extra")
+    token = request_id_var.set("from-context")
+    try:
+        RequestIdFilter().filter(record)
+    finally:
+        request_id_var.reset(token)
+
+    assert getattr(record, "request_id", None) == "from-extra"
+
+
+@pytest.mark.usefixtures("restore_root_logger")
+def test_configured_logging_puts_the_request_id_in_json_lines() -> None:
+    configure_logging(Settings(app_env="ci", log_level="INFO"))
+    [handler] = logging.getLogger().handlers
+    record = _record()
+    token = request_id_var.set("req-json")
+    try:
+        assert handler.filter(record)
+    finally:
+        request_id_var.reset(token)
+
+    assert json.loads(handler.format(record))["request_id"] == "req-json"
+
+
+@pytest.mark.usefixtures("restore_root_logger")
+def test_uvicorns_access_log_is_replaced_by_ours() -> None:
+    # review_insight.access already logs each request (with request id and latency, and
+    # without the query string, which may hold user input). Uvicorn's own line would
+    # duplicate it and include the query string.
+    configure_logging(Settings(app_env="ci", log_level="INFO"))
+
+    assert not logging.getLogger("uvicorn.access").isEnabledFor(logging.INFO)
+    assert logging.getLogger("uvicorn.error").isEnabledFor(logging.INFO)  # startup lines

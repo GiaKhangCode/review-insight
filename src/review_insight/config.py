@@ -7,11 +7,11 @@ DATABASE_URL in T11, ...).
 """
 
 from functools import lru_cache
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnv = Literal["local", "ci", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -22,6 +22,9 @@ LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LOCAL_DATABASE_URL = "postgresql+asyncpg://review:review@127.0.0.1:5433/review_insight"
 _ASYNC_DRIVER = "postgresql+asyncpg"
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Shorter keys are guessable placeholders ("change-me-local-key"); `secrets.token_urlsafe(32)`
+# gives 43 characters.
+MIN_PRODUCTION_API_KEY_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -62,6 +65,12 @@ class Settings(BaseSettings):
     # A secret: the URL embeds the password. Supabase: use the session pooler URL.
     database_url: SecretStr = SecretStr(LOCAL_DATABASE_URL)
 
+    # --- API (T12) ---
+    # Keys accepted in the X-API-Key header, as API_KEYS=key1,key2 (several, so a key can be
+    # rotated without downtime). None configured = every /v1 request is refused.
+    # NoDecode: parse the comma-separated string ourselves instead of expecting JSON.
+    api_keys: Annotated[tuple[SecretStr, ...], NoDecode] = ()
+
     @field_validator("google_api_key", "langfuse_public_key", "langfuse_secret_key", mode="before")
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
@@ -80,6 +89,30 @@ class Settings(BaseSettings):
                 "(replace the scheme of the URL your provider shows)"
             )
         return value
+
+    @field_validator("api_keys", mode="before")
+    @classmethod
+    def _split_api_keys(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(key.strip() for key in value.split(",") if key.strip())
+        return value
+
+    @model_validator(mode="after")
+    def _production_needs_strong_api_keys(self) -> Self:
+        if self.app_env != "production":
+            return self
+        if not self.api_keys:
+            raise ValueError("API_KEYS must be set when APP_ENV=production")
+        weak = sum(
+            len(key.get_secret_value()) < MIN_PRODUCTION_API_KEY_LENGTH for key in self.api_keys
+        )
+        if weak:
+            # Count only: never echo a key, even a weak one.
+            raise ValueError(
+                f"{weak} API key(s) shorter than {MIN_PRODUCTION_API_KEY_LENGTH} characters; "
+                'generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            )
+        return self
 
     @model_validator(mode="after")
     def _production_needs_a_key(self) -> Self:

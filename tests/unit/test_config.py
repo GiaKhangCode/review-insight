@@ -1,4 +1,4 @@
-"""Settings (12-factor config): LLM (T7), Langfuse (T9) and database (T11) settings."""
+"""Settings (12-factor config): LLM (T7), Langfuse (T9), database (T11), API keys (T12)."""
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -16,6 +16,7 @@ ENV_VARS = (
     "LANGFUSE_HOST",
     "PROMPT_LABEL",
     "DATABASE_URL",
+    "API_KEYS",
 )
 
 
@@ -73,7 +74,7 @@ def test_requiring_a_missing_key_says_how_to_fix_it() -> None:
 def test_production_refuses_to_start_without_a_key() -> None:
     # Fail fast at startup, not on the first customer request.
     with pytest.raises(ValidationError, match="GOOGLE_API_KEY"):
-        Settings(_env_file=None, app_env="production")
+        Settings(_env_file=None, app_env="production", database_url=REMOTE_URL, api_keys=STRONG_KEY)
 
 
 @pytest.mark.parametrize("timeout", [0, -1, 121])
@@ -169,12 +170,76 @@ def test_production_refuses_a_local_database(host: str) -> None:
     url = f"postgresql+asyncpg://review:review@{host}:5432/review_insight"
 
     with pytest.raises(ValidationError, match="DATABASE_URL"):
-        Settings(_env_file=None, app_env="production", google_api_key="k", database_url=url)
+        Settings(
+            _env_file=None,
+            app_env="production",
+            google_api_key="k",
+            database_url=url,
+            api_keys=STRONG_KEY,
+        )
 
 
 def test_production_accepts_a_remote_database() -> None:
     settings = Settings(
-        _env_file=None, app_env="production", google_api_key="k", database_url=REMOTE_URL
+        _env_file=None,
+        app_env="production",
+        google_api_key="k",
+        database_url=REMOTE_URL,
+        api_keys=STRONG_KEY,
     )
 
     assert settings.database_url.get_secret_value() == REMOTE_URL
+
+
+# --- API keys (T12) ----------------------------------------------------------------------
+
+STRONG_KEY = "k" * 32
+PROD = {"app_env": "production", "google_api_key": "k", "database_url": REMOTE_URL}
+
+
+def test_no_api_keys_by_default() -> None:
+    # Fail closed: with no keys configured, every /v1 request is refused.
+    assert Settings(_env_file=None).api_keys == ()
+
+
+def test_api_keys_are_a_comma_separated_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The format .env.example documents; blanks and surrounding spaces are ignored.
+    monkeypatch.setenv("API_KEYS", " key-one, key-two ,, ")
+
+    keys = Settings(_env_file=None).api_keys
+
+    assert [key.get_secret_value() for key in keys] == ["key-one", "key-two"]
+
+
+def test_api_keys_never_appear_in_repr_or_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("API_KEYS", "secret-key-one,secret-key-two")
+
+    settings = Settings(_env_file=None)
+
+    assert "secret-key" not in repr(settings)
+    assert "secret-key" not in str(settings.model_dump())
+
+
+def test_production_refuses_to_start_without_api_keys() -> None:
+    with pytest.raises(ValidationError, match="API_KEYS"):
+        Settings(_env_file=None, **PROD)
+
+
+def test_production_refuses_short_api_keys() -> None:
+    # Placeholders like "change-me-local-key" are guessable; 32+ random characters are not.
+    with pytest.raises(ValidationError, match="32") as excinfo:
+        Settings(_env_file=None, **PROD, api_keys=f"{STRONG_KEY},change-me-local-key")
+
+    assert "change-me" not in str(excinfo.value)  # never echo a key, even a weak one
+
+
+def test_production_accepts_strong_api_keys() -> None:
+    settings = Settings(_env_file=None, **PROD, api_keys=STRONG_KEY)
+
+    assert [key.get_secret_value() for key in settings.api_keys] == [STRONG_KEY]
+
+
+def test_short_api_keys_are_fine_outside_production() -> None:
+    settings = Settings(_env_file=None, api_keys="change-me-local-key")
+
+    assert len(settings.api_keys) == 1
