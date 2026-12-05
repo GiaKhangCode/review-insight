@@ -133,14 +133,29 @@ ViSFD has no urgency or routing labels, so we create **150 reviews** (sampled fr
 ```
 reviews          (id uuid pk, text text, text_hash char(64) unique, source text, product_id text null, created_at timestamptz)
 analyses         (id uuid pk, review_id fk, model text, prompt_name text, prompt_version int,
+                  fewshot text,                                      -- none | static | dynamic
                   result jsonb, urgency text, route_to text,
-                  input_tokens int, output_tokens int, cost_usd numeric, latency_ms int,
-                  langfuse_trace_id text, created_at timestamptz,
-                  unique(review_id, model, prompt_version))
-analysis_aspects (analysis_id fk, aspect text, sentiment text)       -- flattened for aggregation
+                  input_tokens int, output_tokens int, cost_usd numeric(12,8), latency_ms int,
+                  langfuse_trace_id text null, created_at timestamptz,
+                  unique(review_id, model, prompt_version, fewshot))
+analysis_aspects (analysis_id fk, aspect text, sentiment text,       -- flattened for aggregation
+                  pk(analysis_id, aspect))
 batch_jobs       (id uuid pk, status text, total int, succeeded int, failed int,
                   created_at timestamptz, finished_at timestamptz null)
 ```
+
+Decided in T11 (2026-12-05):
+- `analyses.fewshot` is part of the unique key, which is also the exact-match cache key (T14):
+  prompt v3 serves both few-shot strategies, so a strategy change must be a cache miss.
+- Label columns (`aspect`, `sentiment`, `urgency`, `route_to`, `fewshot`, `status`) are `text`
+  with a CHECK generated from the domain enums, not Postgres ENUM types: adding a label is a
+  one-line migration. `batch_jobs.status` is `pending | running | completed | failed`.
+- Foreign keys cascade on delete. `text_hash` is the sha256 hex of the normalized text; the
+  text itself is stored as written. Indexes on `reviews.created_at` and `reviews.product_id`
+  for `/insights`. Every constraint has a deterministic name (for Alembic).
+- Row level security is enabled on every table, with no policy: Supabase exposes the public
+  schema through its Data API to anyone holding the anon key, and RLS denies those roles
+  everything. The app connects as the table owner, which RLS does not restrict.
 
 ---
 
