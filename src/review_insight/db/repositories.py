@@ -10,19 +10,32 @@ Concurrency is left to the database, never to a Python check-then-act:
 
 import hashlib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, cast
 
+import numpy as np
+import numpy.typing as npt
 from sqlalchemy import CursorResult, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.sql import func
 
-from review_insight.db.models import Analysis, AnalysisAspect, BatchJob, JobStatus, Review
+from review_insight.data.visfd import AspectLabel, GoldReview
+from review_insight.db.models import (
+    Analysis,
+    AnalysisAspect,
+    BatchJob,
+    FewshotExample,
+    JobStatus,
+    Review,
+)
+from review_insight.domain.enums import Aspect, Sentiment
 from review_insight.domain.grounding import normalize_text
 from review_insight.domain.schemas import AnalysisResult
+from review_insight.llm.fewshot import EmbeddingIndex
 from review_insight.llm.pricing import TokenUsage
 
 _COST_QUANTUM = Decimal("0.00000001")  # NUMERIC(12, 8)
@@ -204,3 +217,129 @@ async def fail_interrupted_batch_jobs(session: AsyncSession) -> int:
         .values(status=JobStatus.FAILED.value, finished_at=func.now())
     )
     return cast(CursorResult[Any], result).rowcount
+
+
+# --- Few-shot example pool (T13b) --------------------------------------------------------
+
+# Float32, little-endian: what numpy writes and np.frombuffer reads back without parsing.
+_VECTOR_DTYPE = np.dtype("<f4")
+
+
+@dataclass(frozen=True, eq=False)
+class FewshotPool:
+    """The pool as the few-shot strategies use it: reviews, and vectors aligned with them."""
+
+    reviews: list[GoldReview]
+    index: EmbeddingIndex
+
+
+def fewshot_rows(
+    reviews: Sequence[GoldReview], vectors: npt.NDArray[np.float32], *, model: str
+) -> list[dict[str, Any]]:
+    """Table rows for reviews[i] with vectors[i]."""
+    if len(reviews) != len(vectors):
+        # A shift would attach every vector to the wrong review, silently.
+        raise ValueError(f"{len(reviews)} reviews but {len(vectors)} vectors")
+    return [
+        {
+            "review_index": review.index,
+            "text": review.text,
+            "n_star": review.n_star,
+            # Sorted: the same labels always serialize the same way.
+            "labels": sorted(
+                [label.aspect.value, label.sentiment.value] for label in review.labels
+            ),
+            "embedding": np.asarray(vector, dtype=_VECTOR_DTYPE).tobytes(),
+            "embedding_model": model,
+        }
+        for review, vector in zip(reviews, vectors, strict=True)
+    ]
+
+
+async def upsert_fewshot_examples(
+    session: AsyncSession,
+    *,
+    reviews: Sequence[GoldReview],
+    vectors: npt.NDArray[np.float32],
+    model: str,
+    chunk_size: int = 500,
+) -> int:
+    """Insert or update pool rows by train index; returns how many were written.
+
+    Chunked: one statement per `chunk_size` rows keeps memory and statement size bounded
+    (7,786 rows carry ~96 MB of vectors).
+    """
+    rows = fewshot_rows(reviews, vectors, model=model)
+    for start in range(0, len(rows), chunk_size):
+        statement = pg_insert(FewshotExample).values(rows[start : start + chunk_size])
+        await session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[FewshotExample.review_index],
+                set_={
+                    column: statement.excluded[column]
+                    for column in ("text", "n_star", "labels", "embedding", "embedding_model")
+                },
+            )
+        )
+    return len(rows)
+
+
+async def load_fewshot_pool(
+    session: AsyncSession, *, model: str, chunk_size: int = 500
+) -> FewshotPool | None:
+    """The whole pool ordered by train index, or None when it is empty.
+
+    Read in chunks of `chunk_size` rows (~6 MB): one SELECT of all 96 MB outlived
+    Supabase's 2-minute statement_timeout over a slow link. Keyset pagination (index >
+    last seen), not OFFSET, so every chunk is an index range scan of the same cost.
+    """
+    rows: list[FewshotExample] = []
+    last = -1
+    while True:
+        chunk = (
+            (
+                await session.execute(
+                    select(FewshotExample)
+                    .where(FewshotExample.review_index > last)
+                    .order_by(FewshotExample.review_index)
+                    .limit(chunk_size)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not chunk:
+            break
+        rows.extend(chunk)
+        last = chunk[-1].review_index
+    if not rows:
+        return None
+
+    models = {row.embedding_model for row in rows}
+    if models != {model}:
+        raise ValueError(f"the pool holds {sorted(models)} vectors, but queries use {model}")
+    dimensions = {len(row.embedding) // _VECTOR_DTYPE.itemsize for row in rows}
+    if len(dimensions) != 1:
+        raise ValueError(f"the pool mixes vector dimensions {sorted(dimensions)}")
+
+    reviews = [
+        GoldReview(
+            split="train",
+            index=row.review_index,
+            text=row.text,
+            n_star=row.n_star,
+            posted_at=None,  # not needed to show an example
+            labels=frozenset(
+                AspectLabel(Aspect(aspect), Sentiment(sentiment))
+                for aspect, sentiment in row.labels
+            ),
+        )
+        for row in rows
+    ]
+    vectors = np.stack([np.frombuffer(row.embedding, dtype=_VECTOR_DTYPE) for row in rows])
+    index = EmbeddingIndex(
+        indices=np.array([row.review_index for row in rows], dtype=np.int64),
+        vectors=vectors.astype(np.float32, copy=False),
+        model=model,
+    )
+    return FewshotPool(reviews=reviews, index=index)
