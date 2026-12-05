@@ -35,6 +35,12 @@ from review_insight.llm.prompts import sanitize_review
 EMBEDDING_TASK_TYPE = "SEMANTIC_SIMILARITY"
 
 
+class FewShotUnavailable(RuntimeError):  # noqa: N818 - reads as a state, like LLMUnavailable
+    """Examples could not be selected for a transient reason (the embedding API failed or
+    answered nonsense). The caller may fall back to static examples. Configuration errors
+    (e.g. a query vector of the wrong dimension) stay ValueErrors: they must not be hidden."""
+
+
 class FewShotStrategy(Protocol):
     name: str
 
@@ -211,7 +217,14 @@ class DynamicFewShot:
         self._unit = (index.vectors / norms).astype(np.float32)
 
     async def select(self, review: str) -> list[GoldReview]:
-        query = np.asarray(await self._embedder.aembed_query(review), dtype=np.float32)
+        try:
+            raw = await self._embedder.aembed_query(review)
+        except Exception as exc:  # timeouts, 5xx, quota: the selection is unavailable
+            # The type too: a timeout from asyncio.wait_for has an empty message.
+            raise FewShotUnavailable(
+                f"query embedding failed ({type(exc).__name__}): {exc}"
+            ) from exc
+        query = np.asarray(raw, dtype=np.float32)
         if query.shape != (self._unit.shape[1],):
             raise ValueError(
                 f"query embedding dimension {query.shape} does not match the index "
@@ -219,7 +232,7 @@ class DynamicFewShot:
             )
         norm = np.linalg.norm(query)
         if norm == 0:
-            raise ValueError("query embedding is a zero vector")
+            raise FewShotUnavailable("query embedding is a zero vector")
 
         scores = self._unit @ (query / norm)
         # lexsort sorts by the last key first: highest score, then lowest review index.

@@ -11,6 +11,7 @@ from review_insight.domain.enums import Aspect, Sentiment
 from review_insight.llm.fewshot import (
     DynamicFewShot,
     EmbeddingIndex,
+    FewShotUnavailable,
     StaticFewShot,
     format_examples,
 )
@@ -306,10 +307,13 @@ def test_dynamic_pool_must_come_from_the_train_split() -> None:
 
 
 async def test_a_query_vector_of_the_wrong_size_is_an_error() -> None:
+    # A configuration bug (another embedding model): an error, never a silent fallback.
     strategy, _ = _dynamic([1.0, 0.0, 0.0])
 
-    with pytest.raises(ValueError, match="dimension"):
+    with pytest.raises(ValueError, match="dimension") as excinfo:
         await strategy.select("máy nóng")
+
+    assert not isinstance(excinfo.value, FewShotUnavailable)
 
 
 def test_dynamic_has_a_stable_name_for_configs_and_traces() -> None:
@@ -323,8 +327,24 @@ def test_the_pool_must_not_repeat_a_review_index() -> None:
         StaticFewShot([*POOL, POOL[0]], indices=HAND_PICKED)
 
 
-async def test_a_zero_query_vector_is_an_error() -> None:
+async def test_a_zero_query_vector_means_the_selection_is_unavailable() -> None:
+    # A broken answer from the embedding API, not a configuration bug: the caller may fall
+    # back to static examples.
     strategy, _ = _dynamic([0.0, 0.0])
 
-    with pytest.raises(ValueError, match="zero"):
+    with pytest.raises(FewShotUnavailable, match="zero"):
         await strategy.select("máy nóng")
+
+
+class FailingEmbedder:
+    async def aembed_query(self, text: str) -> list[float]:
+        raise TimeoutError("embedding request timed out")
+
+
+async def test_a_failed_query_embedding_means_the_selection_is_unavailable() -> None:
+    strategy = DynamicFewShot(POOL, index=_index(TRAIN_VECTORS), embedder=FailingEmbedder(), k=3)
+
+    with pytest.raises(FewShotUnavailable) as excinfo:
+        await strategy.select("máy nóng")
+
+    assert isinstance(excinfo.value.__cause__, TimeoutError)  # the reason is kept for logs
