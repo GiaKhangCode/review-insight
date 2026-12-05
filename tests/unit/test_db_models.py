@@ -15,6 +15,7 @@ from review_insight.db.models import (
     AnalysisAspect,
     Base,
     BatchJob,
+    FewshotExample,
     JobStatus,
     Review,
 )
@@ -41,12 +42,19 @@ def _checks(name: str) -> dict[str, str]:
 # --- Tables and columns ------------------------------------------------------------------
 
 
-def test_the_four_spec_tables_exist() -> None:
-    assert set(Base.metadata.tables) == {"reviews", "analyses", "analysis_aspects", "batch_jobs"}
+def test_the_spec_tables_exist() -> None:
+    assert set(Base.metadata.tables) == {
+        "reviews",
+        "analyses",
+        "analysis_aspects",
+        "batch_jobs",
+        "fewshot_examples",  # T13b: the private example pool
+    }
     assert Review.__tablename__ == "reviews"
     assert Analysis.__tablename__ == "analyses"
     assert AnalysisAspect.__tablename__ == "analysis_aspects"
     assert BatchJob.__tablename__ == "batch_jobs"
+    assert FewshotExample.__tablename__ == "fewshot_examples"
 
 
 @pytest.mark.parametrize(
@@ -69,6 +77,10 @@ def test_the_four_spec_tables_exist() -> None:
             "batch_jobs",
             {"id", "status", "total", "succeeded", "failed", "created_at", "finished_at"},
         ),
+        (
+            "fewshot_examples",
+            {"review_index", "text", "n_star", "labels", "embedding", "embedding_model"},
+        ),
     ],
 )  # fmt: skip
 def test_columns_match_the_spec(table: str, columns: set[str]) -> None:
@@ -83,6 +95,7 @@ def test_columns_match_the_spec(table: str, columns: set[str]) -> None:
         ("analyses", {"langfuse_trace_id"}),  # tracing may be off (no Langfuse keys)
         ("analysis_aspects", set()),
         ("batch_jobs", {"finished_at"}),
+        ("fewshot_examples", set()),
     ],
 )
 def test_only_the_optional_columns_are_nullable(table: str, nullable: set[str]) -> None:
@@ -215,3 +228,34 @@ def test_every_constraint_has_a_deterministic_name() -> None:
         for index in table.indexes:
             assert index.name, f"unnamed index on {table.name}"
     assert _table("reviews").primary_key.name == "pk_reviews"
+
+
+# --- Few-shot example pool (T13b) --------------------------------------------------------
+
+
+def test_the_example_pool_is_keyed_by_train_index() -> None:
+    primary_key = _table("fewshot_examples").primary_key
+    assert [c.name for c in primary_key.columns] == ["review_index"]
+    # A train index, not a generated id: the upload is an idempotent upsert by index.
+    assert _table("fewshot_examples").c.review_index.autoincrement is False
+
+
+def test_the_example_pool_types() -> None:
+    ddl = _ddl("fewshot_examples")
+
+    assert "review_index INTEGER NOT NULL" in ddl
+    assert "labels JSONB NOT NULL" in ddl  # [["BATTERY", "positive"], ...]
+    assert "embedding BYTEA NOT NULL" in ddl  # float32 little-endian, 4 bytes per value
+
+
+@pytest.mark.parametrize(
+    ("name", "fragment"),
+    [
+        ("ck_fewshot_examples_n_star", "n_star BETWEEN 1 AND 5"),
+        ("ck_fewshot_examples_review_index", "review_index >= 0"),
+        # Whole float32 values only: a truncated vector is refused by the database.
+        ("ck_fewshot_examples_embedding", "mod(octet_length(embedding), 4) = 0"),
+    ],
+)
+def test_the_example_pool_is_checked(name: str, fragment: str) -> None:
+    assert fragment in _checks("fewshot_examples")[name]

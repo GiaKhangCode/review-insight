@@ -1,5 +1,6 @@
 """Exact-match cache (T14): a stored answer is returned without calling the model."""
 
+import dataclasses
 import statistics
 import time
 import unicodedata
@@ -84,17 +85,20 @@ async def test_the_key_uses_the_normalized_text(
 async def test_another_prompt_version_or_strategy_is_a_miss(
     session_factory: async_sessionmaker[AsyncSession], change: dict[str, object]
 ) -> None:
-    analyze = FakeAnalyze(make_analysis())
+    # Each analysis carries the strategy its service really used, as the analyzer does.
+    strategy = change.get("fewshot")
+    zero_shot = FakeAnalyze(make_analysis())
+    other = FakeAnalyze(dataclasses.replace(make_analysis(), fewshot=strategy))
 
     async with session_factory() as session:
-        await _service(analyze).analyze(session, text=TEXT, source="api")
+        await _service(zero_shot).analyze(session, text=TEXT, source="api")
     async with session_factory() as session:
-        outcome = await _service(analyze, **change).analyze(  # type: ignore[arg-type]
+        outcome = await _service(other, **change).analyze(  # type: ignore[arg-type]
             session, text=TEXT, source="api"
         )
 
     assert outcome.cached is False
-    assert len(analyze.texts) == 2
+    assert (len(zero_shot.texts), len(other.texts)) == (1, 1)
     assert await _rows(session_factory) == 2  # one row per key
 
 
@@ -134,6 +138,44 @@ async def test_a_failed_analysis_is_not_cached(
 
     assert outcome.cached is False  # the second request reached the model
     assert len(analyze.texts) == 2
+
+
+async def _stored_fewshot(factory: async_sessionmaker[AsyncSession]) -> list[str]:
+    async with factory() as session:
+        return list((await session.scalars(select(AnalysisRow.fewshot))).all())
+
+
+async def test_the_strategy_actually_used_is_stored(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    # Configured dynamic, but this answer was made with static examples (the query
+    # embedding failed). It is stored as static, so it says how it was produced...
+    degraded = dataclasses.replace(make_analysis(), fewshot="static")
+    analyze = FakeAnalyze(degraded, dataclasses.replace(make_analysis(), fewshot="dynamic"))
+    service = _service(analyze, fewshot="dynamic")
+
+    async with session_factory() as session:
+        first = await service.analyze(session, text=TEXT, source="api")
+    async with session_factory() as session:
+        second = await service.analyze(session, text=TEXT, source="api")
+    async with session_factory() as session:
+        third = await service.analyze(session, text=TEXT, source="api")
+
+    # ...and, like a fallback model's answer, it is not reused for dynamic lookups.
+    assert (first.cached, second.cached, third.cached) == (False, False, True)
+    assert len(analyze.texts) == 2
+    assert sorted(await _stored_fewshot(session_factory)) == ["dynamic", "static"]
+
+
+async def test_a_zero_shot_answer_is_stored_as_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    analyze = FakeAnalyze(make_analysis())  # fewshot None: a zero-shot prompt
+
+    async with session_factory() as session:
+        await _service(analyze).analyze(session, text=TEXT, source="api")
+
+    assert await _stored_fewshot(session_factory) == ["none"]
 
 
 # --- API ---------------------------------------------------------------------------------

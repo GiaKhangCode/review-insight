@@ -45,7 +45,7 @@ class AnalysisService:
         analyze: AnalyzeFn,
         prompt_name: str,
         prompt_version: int,
-        fewshot: str,
+        fewshot: str,  # the configured strategy: the cache lookup key
         cache_model: str,  # the primary model: only its answers are served from the cache
     ) -> None:
         self._analyze = analyze
@@ -90,7 +90,9 @@ class AnalysisService:
             model=analysis.model,
             prompt_name=self._prompt_name,
             prompt_version=self._prompt_version,
-            fewshot=self._fewshot,
+            # The strategy actually used: "static" when a dynamic selection degraded. Such an
+            # answer is then not reused for dynamic lookups (like a fallback model's).
+            fewshot=analysis.fewshot or "none",
             usage=analysis.usage,
             cost_usd=analysis.cost_usd,
             latency_ms=analysis.latency_ms,
