@@ -9,19 +9,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from pydantic import BaseModel
 
 from review_insight import __version__
-from review_insight.config import AppEnv, Settings, get_settings
+from review_insight.api import health
+from review_insight.api.errors import ErrorEnvelope, install_error_handlers
+from review_insight.api.middleware import RequestIdMiddleware
+from review_insight.config import Settings, get_settings
+from review_insight.db.session import build_engine, build_session_factory
 from review_insight.observability.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
-
-
-class HealthResponse(BaseModel):
-    status: str
-    version: str
-    env: AppEnv
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -31,22 +28,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Startup: later tasks open the DB pool (T11) and recover batch jobs (T15) here.
+        # The engine opens no connection here: an unreachable database must not stop the
+        # app from starting. /readyz reports it instead.
+        engine = build_engine(settings.database_url)
+        app.state.engine = engine
+        app.state.session_factory = build_session_factory(engine)
         logger.info("app starting", extra={"version": __version__, "env": settings.app_env})
-        yield
-        # Shutdown: close pools, flush Langfuse buffers (T9, T11).
-        logger.info("app stopped")
+        try:
+            yield
+        finally:
+            await engine.dispose()  # close pooled connections cleanly
+            logger.info("app stopped")
 
     app = FastAPI(
         title="ReviewInsight API",
         version=__version__,
         summary="Aspect-based sentiment, urgency and routing for Vietnamese reviews.",
         lifespan=lifespan,
+        # Every error has this shape (SPEC section 5); documented once for all routes.
+        responses={"default": {"model": ErrorEnvelope, "description": "Error"}},
     )
+    app.state.settings = settings  # read by dependencies and probes (api/deps.py)
 
-    @app.get("/healthz", response_model=HealthResponse, tags=["ops"])
-    async def healthz() -> HealthResponse:
-        """Liveness probe: the process is up. Deliberately checks nothing else."""
-        return HealthResponse(status="ok", version=__version__, env=settings.app_env)
-
+    install_error_handlers(app)
+    app.add_middleware(RequestIdMiddleware)
+    app.include_router(health.router)
     return app
