@@ -90,4 +90,5 @@ def build_analysis_service(
         prompt_name=prompt.name,
         prompt_version=prompt.version,
         fewshot=settings.fewshot_strategy,
+        cache_model=settings.primary_model,
     )

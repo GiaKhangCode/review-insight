@@ -3,6 +3,11 @@
 The model runs first and the database is written only for an accepted answer, in one
 transaction (review, analysis, aspects): a rejected or missing answer stores nothing.
 
+Exact-match cache (T14): a review already answered by the primary model with the same
+prompt version and few-shot strategy is answered from storage, without a model call. The key
+is the hash of the normalized text. Answers from the fallback model are stored but not
+reused: the next identical request tries the primary again.
+
 The service knows neither Gemini nor Langfuse: it gets an `analyze` function
 (`analyze_traced(analyzer, langfuse)` in the app, a fake in tests). It commits explicitly,
 before the response is built, so a failed commit is an error and never hides behind a 200.
@@ -28,23 +33,49 @@ class AnalyzeOutcome:
     result: AnalysisResult
     model: str  # the model that served the stored answer (the fallback, if it was used)
     prompt_version: int
-    cached: bool  # always False until the exact-match cache (T14)
+    cached: bool  # answered from storage, without a model call
     latency_ms: int  # this request's model time, summed over attempts
     trace_id: str | None  # this request's Langfuse trace
 
 
 class AnalysisService:
     def __init__(
-        self, *, analyze: AnalyzeFn, prompt_name: str, prompt_version: int, fewshot: str
+        self,
+        *,
+        analyze: AnalyzeFn,
+        prompt_name: str,
+        prompt_version: int,
+        fewshot: str,
+        cache_model: str,  # the primary model: only its answers are served from the cache
     ) -> None:
         self._analyze = analyze
         self._prompt_name = prompt_name
         self._prompt_version = prompt_version
         self._fewshot = fewshot
+        self._cache_model = cache_model
 
     async def analyze(
         self, session: AsyncSession, *, text: str, source: str, product_id: str | None = None
     ) -> AnalyzeOutcome:
+        hit = await repo.find_analysis(
+            session,
+            text_hash=repo.text_hash(text),
+            model=self._cache_model,
+            prompt_version=self._prompt_version,
+            fewshot=self._fewshot,
+        )
+        if hit is not None:
+            # No model call: no model time for this request, and no trace to point at.
+            return AnalyzeOutcome(
+                review_id=hit.review_id,
+                result=AnalysisResult.model_validate(hit.result),
+                model=hit.model,
+                prompt_version=hit.prompt_version,
+                cached=True,
+                latency_ms=0,
+                trace_id=None,
+            )
+
         analysis, trace_id = await self._analyze(text)
         # Raises InvalidLLMOutput (502) for a rejected answer, before anything is written.
         result = analysis.unwrap()

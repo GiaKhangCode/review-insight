@@ -27,7 +27,11 @@ def _client(database_url: str, analyze: FakeAnalyze) -> TestClient:
         app_env="ci", log_level="WARNING", database_url=database_url, api_keys=API_KEY
     )
     service = AnalysisService(
-        analyze=analyze, prompt_name="analyze_review", prompt_version=2, fewshot="none"
+        analyze=analyze,
+        prompt_name="analyze_review",
+        prompt_version=2,
+        fewshot="none",
+        cache_model="gemini-3.1-flash-lite",
     )
     return TestClient(create_app(settings, analysis_service=service))
 

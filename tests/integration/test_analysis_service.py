@@ -1,5 +1,6 @@
 """AnalysisService against a real Postgres: analyze, then persist in one transaction."""
 
+import asyncio
 import dataclasses
 import uuid
 from decimal import Decimal
@@ -13,15 +14,20 @@ from review_insight.db.models import Analysis as AnalysisRow
 from review_insight.db.models import AnalysisAspect, Review
 from review_insight.domain.enums import Route, Urgency
 from review_insight.domain.schemas import AnalysisResult
+from review_insight.llm.analyzer import Analysis
 from review_insight.llm.errors import InvalidLLMOutput, LLMUnavailable
-from review_insight.services.analysis_service import AnalysisService
+from review_insight.services.analysis_service import AnalysisService, AnalyzeFn, AnalyzeOutcome
 
 pytestmark = pytest.mark.integration
 
 
-def _service(analyze: FakeAnalyze) -> AnalysisService:
+def _service(analyze: AnalyzeFn) -> AnalysisService:
     return AnalysisService(
-        analyze=analyze, prompt_name="analyze_review", prompt_version=2, fewshot="none"
+        analyze=analyze,
+        prompt_name="analyze_review",
+        prompt_version=2,
+        fewshot="none",
+        cache_model="gemini-3.1-flash-lite",
     )
 
 
@@ -122,21 +128,47 @@ async def test_no_model_answer_raises_and_stores_nothing(
         assert await _count(other, Review) == 0
 
 
-async def test_the_same_text_twice_keeps_one_review_and_the_first_answer(
+class GatedAnalyze:
+    """Answers only once both concurrent requests are in the model call, so both have
+    already missed the cache: the race the storage layer must survive."""
+
+    def __init__(self, first: Analysis, second: Analysis) -> None:
+        self.answers = {1: (first, "trace-first"), 2: (second, "trace-second")}
+        self.calls = 0
+        self.both_in = asyncio.Event()
+
+    async def __call__(self, text: str) -> tuple[Analysis, str | None]:
+        self.calls += 1
+        call = self.calls
+        if self.calls == 2:
+            self.both_in.set()
+        await asyncio.wait_for(self.both_in.wait(), timeout=5)
+        if call == 2:
+            await asyncio.sleep(0.2)  # the second request saves after the first
+        return self.answers[call]
+
+
+async def _concurrently(
+    service: AnalysisService, factory: async_sessionmaker[AsyncSession]
+) -> list[AnalyzeOutcome]:
+    async def one() -> AnalyzeOutcome:
+        async with factory() as session:
+            return await service.analyze(session, text=TEXT, source="api")
+
+    return list(await asyncio.gather(one(), one()))
+
+
+async def test_concurrent_misses_keep_one_review_and_the_first_answer(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    # No cache lookup yet (T14): the model is called again, but storage stays idempotent
-    # and both callers get the stored answer.
+    # Two identical requests that both missed the cache: storage stays idempotent and both
+    # callers get the stored answer.
     other_answer = AnalysisResult(aspects=[], urgency=Urgency.LOW, route_to=Route.NONE)
-    analyze = FakeAnalyze(make_analysis(), make_analysis(other_answer))
-    service = _service(analyze)
+    analyze = GatedAnalyze(make_analysis(), make_analysis(other_answer))
 
-    async with session_factory() as session:
-        first = await service.analyze(session, text=TEXT, source="api")
-    async with session_factory() as session:
-        second = await service.analyze(session, text=TEXT, source="api")
+    first, second = await _concurrently(_service(analyze), session_factory)
 
-    assert len(analyze.texts) == 2
+    assert analyze.calls == 2  # both reached the model
     assert second.review_id == first.review_id
     assert second.result == first.result == RESULT
     async with session_factory() as other:
@@ -149,13 +181,9 @@ async def test_trace_and_latency_describe_this_request_not_the_stored_one(
 ) -> None:
     # The answer comes from storage, but X-Trace-ID must lead to the trace of the call that
     # just happened, and latency is what this caller waited.
-    service_first = _service(FakeAnalyze(make_analysis(), trace_id="trace-first"))
     slower = dataclasses.replace(make_analysis(), latency_ms=2500.0)
-    service_second = _service(FakeAnalyze(slower, trace_id="trace-second"))
+    analyze = GatedAnalyze(make_analysis(), slower)
 
-    async with session_factory() as session:
-        await service_first.analyze(session, text=TEXT, source="api")
-    async with session_factory() as session:
-        second = await service_second.analyze(session, text=TEXT, source="api")
+    _, second = await _concurrently(_service(analyze), session_factory)
 
     assert (second.trace_id, second.latency_ms) == ("trace-second", 2500)
