@@ -1,4 +1,4 @@
-"""Settings (12-factor config): LLM (T7), Langfuse (T9), database (T11), API keys (T12)."""
+"""Settings (12-factor config): LLM, Langfuse, database, API keys and few-shot settings."""
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -17,6 +17,7 @@ ENV_VARS = (
     "PROMPT_LABEL",
     "DATABASE_URL",
     "API_KEYS",
+    "FEWSHOT_STRATEGY",
 )
 
 
@@ -243,3 +244,27 @@ def test_short_api_keys_are_fine_outside_production() -> None:
     settings = Settings(_env_file=None, api_keys="change-me-local-key")
 
     assert len(settings.api_keys) == 1
+
+
+# --- Few-shot strategy served by the API (T13) -------------------------------------------
+
+
+def test_the_api_serves_zero_shot_by_default() -> None:
+    assert Settings(_env_file=None).fewshot_strategy == "none"
+
+
+@pytest.mark.parametrize("strategy", ["static", "dynamic"])
+def test_few_shot_strategies_are_refused_until_they_are_wired(
+    monkeypatch: pytest.MonkeyPatch, strategy: str
+) -> None:
+    # Known values, but the API cannot serve them yet: the train examples are not shipped
+    # (UIT-ViSFD is not redistributed). Fail at startup instead of serving another config.
+    monkeypatch.setenv("FEWSHOT_STRATEGY", strategy)
+
+    with pytest.raises(ValidationError, match=r"FEWSHOT_STRATEGY=none"):
+        Settings(_env_file=None)
+
+
+def test_an_unknown_strategy_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, fewshot_strategy="random")

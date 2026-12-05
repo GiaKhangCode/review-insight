@@ -163,7 +163,9 @@ class PromptRegistry(Protocol):
         name: str,
         *,
         label: str | None = None,
-        type: Literal["chat", "text"] = "text",  # shadows the builtin: Langfuse's name for it
+        # Only chat prompts are used. Declared exactly like that overload of the Langfuse
+        # client (type required), so the real client satisfies this protocol for mypy.
+        type: Literal["chat"],  # shadows the builtin: Langfuse's name for it
         fetch_timeout_seconds: int | None = None,
         max_retries: int | None = None,
     ) -> Any: ...

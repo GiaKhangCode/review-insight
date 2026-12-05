@@ -15,6 +15,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnv = Literal["local", "ci", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+FewShotStrategy = Literal["none", "static", "dynamic"]
 
 # The docker compose `db` service (T11): local dev needs no DATABASE_URL. 127.0.0.1, not
 # localhost: Windows tries IPv6 (::1) first, and compose only listens on IPv4, which costs a
@@ -60,6 +61,10 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     # Which Langfuse prompt label to serve; must match a label exactly (case-sensitive).
     prompt_label: str = Field(default="production", pattern=r"^[a-z0-9_-]+$")
+    # How the API picks prompt examples (T13). Only "none" (zero-shot) is served for now:
+    # static and dynamic need train reviews, which a deployed image does not contain
+    # (UIT-ViSFD is not redistributed). Decided after Checkpoint B.
+    fewshot_strategy: FewShotStrategy = "none"
 
     # --- Database (T11) ---
     # A secret: the URL embeds the password. Supabase: use the session pooler URL.
@@ -95,6 +100,17 @@ class Settings(BaseSettings):
     def _split_api_keys(cls, value: object) -> object:
         if isinstance(value, str):
             return tuple(key.strip() for key in value.split(",") if key.strip())
+        return value
+
+    @field_validator("fewshot_strategy")
+    @classmethod
+    def _only_zero_shot_is_served(cls, value: FewShotStrategy) -> FewShotStrategy:
+        if value != "none":
+            # Refuse rather than silently serving zero-shot under a few-shot setting.
+            raise ValueError(
+                f"FEWSHOT_STRATEGY={value} is not served by the API yet (the train examples "
+                "are not deployed); set FEWSHOT_STRATEGY=none"
+            )
         return value
 
     @model_validator(mode="after")
