@@ -22,6 +22,8 @@ ENV_VARS = (
     "FEWSHOT_STATIC_INDICES",
     "EMBEDDING_MODEL",
     "BATCH_CONCURRENCY",
+    "CORS_ORIGINS",
+    "RATE_LIMIT_PER_MINUTE",
 )
 
 
@@ -320,3 +322,52 @@ def test_batch_concurrency_is_bounded(value: int) -> None:
     # (500) cannot start hundreds of simultaneous model calls.
     with pytest.raises(ValidationError):
         Settings(_env_file=None, batch_concurrency=value)
+
+
+# --- CORS and rate limiting (T17) --------------------------------------------------------
+
+
+def test_no_cors_origin_is_allowed_by_default() -> None:
+    # Cross-origin calls are opt-in: an empty allowlist lets no browser page call the API.
+    assert Settings(_env_file=None).cors_origins == ()
+
+
+def test_cors_origins_are_a_comma_separated_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:3000, https://review-insight.example.com")
+
+    assert Settings(_env_file=None).cors_origins == (
+        "http://localhost:3000",
+        "https://review-insight.example.com",
+    )
+
+
+@pytest.mark.parametrize(
+    ("origin", "reason"),
+    [
+        ("*", "explicit origins"),  # an allowlist, not "everyone"
+        ("http://localhost:3000/", "no path"),  # browsers send no trailing slash: never matches
+        ("https://example.com/app", "no path"),
+        ("localhost:3000", "scheme"),
+        ("ftp://example.com", "scheme"),
+    ],
+)
+def test_cors_origins_must_be_exact_origins(origin: str, reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        Settings(_env_file=None, cors_origins=origin)
+
+
+def test_rate_limit_defaults_to_60_per_minute() -> None:
+    assert Settings(_env_file=None).rate_limit_per_minute == 60
+
+
+def test_rate_limit_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "120")
+
+    assert Settings(_env_file=None).rate_limit_per_minute == 120
+
+
+@pytest.mark.parametrize("value", [0, -5, 10_001])
+def test_rate_limit_is_bounded(value: int) -> None:
+    # 0 would refuse every request; switching the limit off is not an option.
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rate_limit_per_minute=value)

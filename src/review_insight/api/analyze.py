@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from review_insight.api.deps import get_session, require_api_key
 from review_insight.api.errors import ApiError, ErrorEnvelope
+from review_insight.api.ratelimit import RATE_LIMITED_RESPONSE, rate_limit
 from review_insight.domain.enums import Route, Urgency
 from review_insight.domain.schemas import AspectSentiment
 from review_insight.services.analysis_service import AnalysisService
@@ -20,7 +21,14 @@ from review_insight.services.analysis_service import AnalysisService
 TRACE_ID_HEADER = "X-Trace-ID"
 MAX_TEXT_LENGTH = 2000
 
-router = APIRouter(prefix="/v1", tags=["analysis"], dependencies=[Depends(require_api_key)])
+# Authentication first, then the key's rate limit (rate_limit depends on require_api_key;
+# FastAPI runs each dependency once per request).
+router = APIRouter(
+    prefix="/v1",
+    tags=["analysis"],
+    dependencies=[Depends(require_api_key), Depends(rate_limit)],
+    responses=RATE_LIMITED_RESPONSE,
+)
 
 
 class AnalyzeRequest(BaseModel):

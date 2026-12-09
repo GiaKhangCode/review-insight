@@ -157,10 +157,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Files: `src/review_insight/api/insights.py`, `db/queries.py`, `tests/integration/test_insights.py`
   - Result (2026-12-09): latest analysis per review (`DISTINCT ON`), Vietnamese days, `from`/`to` required and inclusive (max 366 days), `top` 1-10. The range is a sargable condition on the indexed `reviews.created_at`; no schema change. Tests: `test_insights_queries.py` (seeded data, known answers, day boundaries), `test_insights.py` (HTTP contract). Real run on the T15 data: one-year range in 34 ms locally. Three queries = three round trips (~1.5 s on Supabase from Vietnam): revisit with T23 if needed.
 
-- [ ] **T17: CORS, rate limiting and OpenAPI contract** (S) · deps: T13
+- [x] **T17: CORS, rate limiting and OpenAPI contract** (S) · deps: T13
   - Acceptance: `CORS_ORIGINS` allowlist · per-API-key rate limit → 429 envelope · `tests/contract/openapi.snapshot.json`, where any change requires a deliberate snapshot update
   - Verify: tests for preflight, 429 and snapshot diff
   - Files: `src/review_insight/main.py`, `api/ratelimit.py`, `tests/contract/test_openapi.py`
+  - Result (2026-12-09): own token bucket per API key (no new dependency), 60/min default, every /v1 call = 1 token, 429 + `Retry-After`; dependency at router level, after auth. `CORS_ORIGINS` validated as exact origins; CORS outermost so 401/429 carry its headers. OpenAPI snapshot (7 routes, 22 schemas) with `UPDATE_OPENAPI_SNAPSHOT=1` to update. Tests: `test_ratelimit.py` (fake clock), `test_cors_ratelimit.py`, `tests/contract/test_openapi.py`. Real run: preflight 200 / 400, at 3/min the 4th call is 429 with `Retry-After: 20`.
 
 ### ✅ Checkpoint C (tag `v0.2.0`)
 - [ ] `docker compose up` plus `alembic upgrade head` → analyze, batch and insights all work locally against real Gemini

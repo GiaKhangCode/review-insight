@@ -250,7 +250,7 @@ JSON body `{ "error": { "code": "...", "message": "...", "request_id": "..." } }
 |---|---|---|
 | 401 | `unauthorized` | Missing or invalid API key |
 | 422 | `invalid_input` | Validation failed |
-| 429 | `rate_limited` | Client exceeded its quota |
+| 429 | `rate_limited` | The API key exceeded `RATE_LIMIT_PER_MINUTE` (with `Retry-After`, T17) |
 | 502 | `llm_invalid_output` | Schema still invalid after the repair retry |
 | 503 | `llm_unavailable` | Primary and fallback models both failed or timed out (with `Retry-After`) |
 | 404 | `not_found` | Unknown route or resource (added in T12) |
@@ -266,6 +266,28 @@ logs, which carry the same `request_id` (also returned as `X-Request-ID`). A cal
 `X-Request-ID` is kept if it matches `[A-Za-z0-9._-]{1,128}`, otherwise a new one is
 generated. `API_KEYS` holds comma-separated keys (several, for rotation); with none
 configured every `/v1` request is refused, and production requires keys of 32+ characters.
+
+### Rate limiting, CORS and the OpenAPI contract (T17, decided 2026-12-09)
+- **Rate limit:** a token bucket per API key, in memory (`api/ratelimit.py`, no dependency).
+  Each key holds `RATE_LIMIT_PER_MINUTE` tokens (default 60, 1–10,000; burst = the same
+  number), refilled continuously. Every `/v1` call takes one token, `POST /v1/batch`
+  included (its model spend is bounded by `BATCH_CONCURRENCY` and the 1,000-item cap).
+  Authentication runs first: an invalid key is `401` and never gets a bucket. A refused
+  request takes no token and gets `429 rate_limited` with `Retry-After` in whole seconds,
+  rounded up. Health probes are not limited. **Known limitation:** buckets are per process,
+  so N replicas would allow N × the limit; one replica today, a shared store (Redis) if that
+  changes.
+- **CORS:** `CORS_ORIGINS` is an allowlist of exact origins (`scheme://host[:port]`, no path,
+  no `*`), empty by default (no cross-origin call). Methods `GET`, `POST`; request headers
+  `Content-Type`, `X-API-Key`, `X-Request-ID`; exposed headers `Location`, `Retry-After`,
+  `X-Request-ID`, `X-Trace-ID`; no credentials (the key is a header, never a cookie);
+  preflights cached 10 minutes. CORS is the outermost middleware, so `401`/`429` responses
+  carry CORS headers too. An unhandled `500` does not (Starlette answers it outside user
+  middleware); its details are in the logs under the request id.
+- **Contract:** `tests/contract/openapi.snapshot.json` is the committed OpenAPI document
+  (sorted keys). Any API change fails `tests/contract/test_openapi.py` until the snapshot is
+  regenerated with `UPDATE_OPENAPI_SNAPSHOT=1 uv run pytest tests/contract` and its diff is
+  reviewed in the PR. The frontend generates its types from this document.
 
 ---
 

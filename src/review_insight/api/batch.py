@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from review_insight.api.analyze import AnalyzeRequest
 from review_insight.api.deps import get_session, require_api_key
 from review_insight.api.errors import ApiError, ErrorEnvelope
+from review_insight.api.ratelimit import RATE_LIMITED_RESPONSE, rate_limit
 from review_insight.db import repositories as repo
 from review_insight.db.models import BatchJob, JobStatus
 from review_insight.domain.enums import Route, Urgency
@@ -25,7 +26,14 @@ from review_insight.services.batch_service import BatchInput, BatchService
 MAX_BATCH_ITEMS = 1000  # SPEC §2
 MAX_PAGE_SIZE = 1000  # a whole job fits in one page
 
-router = APIRouter(prefix="/v1", tags=["batch"], dependencies=[Depends(require_api_key)])
+# Authentication first, then the key's rate limit (rate_limit depends on require_api_key;
+# FastAPI runs each dependency once per request).
+router = APIRouter(
+    prefix="/v1",
+    tags=["batch"],
+    dependencies=[Depends(require_api_key), Depends(rate_limit)],
+    responses=RATE_LIMITED_RESPONSE,
+)
 
 
 class BatchRequest(BaseModel):
