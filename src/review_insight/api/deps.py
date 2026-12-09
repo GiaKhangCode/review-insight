@@ -23,7 +23,7 @@ API_KEY_HEADER = "X-API-Key"
 # auto_error=False: a missing header reaches our code, which answers with the error
 # envelope instead of FastAPI's default body. Declaring it via Security also documents the
 # scheme in OpenAPI (the "Authorize" button in /docs).
-_api_key_header = APIKeyHeader(
+api_key_header = APIKeyHeader(
     name=API_KEY_HEADER,
     auto_error=False,
     description="One of the keys in API_KEYS.",
@@ -48,7 +48,7 @@ def _is_known_key(candidate: str, settings: Settings) -> bool:
 
 async def require_api_key(
     request: Request,
-    api_key: Annotated[str | None, Security(_api_key_header)],
+    api_key: Annotated[str | None, Security(api_key_header)],
 ) -> None:
     """401 unless X-API-Key is one of API_KEYS. No keys configured: everything is refused."""
     if not api_key:
