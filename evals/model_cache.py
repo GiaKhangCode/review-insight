@@ -163,19 +163,34 @@ class ThrottledCall:
 # --- Query embeddings (dynamic few-shot) -------------------------------------------------
 
 
-def _read_vector(path: Path) -> list[float] | None:
+def _read_latency(data: dict[str, Any]) -> float | None:
+    """The original request's latency; None for entries written before it was kept."""
+    if "latency_ms" not in data:
+        return None
+    value = data["latency_ms"]
+    # bool is an int subclass: `true` is not a latency.
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError("latency_ms must be a number")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("latency_ms must be a finite, non-negative number")
+    return float(value)
+
+
+def _read_vector(path: Path) -> tuple[list[float], float | None] | None:
     if not path.exists():
         return None
     try:
-        vector = json.loads(path.read_text(encoding="utf-8"))["vector"]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        vector = data["vector"]
         if not isinstance(vector, list) or not vector:
             raise TypeError("vector must be a non-empty list of numbers")
         values = [float(value) for value in vector]
         if not all(math.isfinite(value) for value in values):
             raise ValueError("vector holds NaN or infinity")
+        latency_ms = _read_latency(data)
     except (ValueError, KeyError, TypeError) as exc:
         raise _corrupted(path, exc) from exc
-    return values
+    return values, latency_ms
 
 
 class _EmbedderWrapper:
@@ -191,23 +206,46 @@ class _EmbedderWrapper:
 class DiskCachedEmbedder(_EmbedderWrapper):
     """Replays query vectors already paid for. Keyed by model + the exact text sent.
 
-    Entries hold the vector only: the key is a hash, so no review text is written to disk.
+    Entries hold the vector and the original request's latency: the key is a hash, so no
+    review text is written to disk. The latency is measured around the inner embedder, so
+    it includes retries (a client would wait for them too) and throttle waits, which are
+    zero when reviews are scored one after another: a model call separates two queries.
     """
 
-    def __init__(self, inner: QueryEmbedder, *, cache_dir: Path, model: str) -> None:
+    def __init__(
+        self,
+        inner: QueryEmbedder,
+        *,
+        cache_dir: Path,
+        model: str,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
         self._inner = inner
         self._cache_dir = cache_dir
         self._model = model
+        self._clock = clock
 
     async def __call__(self, text: str) -> list[float]:
+        vector, _ = await self.timed(text)
+        return vector
+
+    async def timed(self, text: str) -> tuple[list[float], float | None]:
+        """The vector and the original request's latency in ms (None: not recorded)."""
         path = _entry_path(self._cache_dir, _hash({"model": self._model, "text": text}))
         hit = await asyncio.to_thread(_read_vector, path)
         if hit is not None:
-            return hit
+            return hit  # the original latency, not the time it took to read the disk
+        start = self._clock()
         vector = await self._inner.aembed_query(text)
-        entry = {"format": _FORMAT, "model": self._model, "vector": vector}
+        latency_ms = (self._clock() - start) * 1000
+        entry = {
+            "format": _FORMAT,
+            "model": self._model,
+            "vector": vector,
+            "latency_ms": latency_ms,
+        }
         await asyncio.to_thread(_write_json, path, entry)
-        return vector
+        return vector, latency_ms
 
 
 class ThrottledEmbedder(_EmbedderWrapper):
