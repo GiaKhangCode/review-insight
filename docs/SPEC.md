@@ -219,8 +219,30 @@ bounded by one `asyncio.Semaphore` shared by all jobs (`BATCH_CONCURRENCY`, defa
 Jobs run in-process. **Known limitation:** jobs in progress are lost on restart and marked
 `failed` at startup. This is documented, not hidden.
 
-### `GET /v1/insights?from=2026-11-01&to=2026-11-21&product_id=…`
+### `GET /v1/insights?from=2026-11-01&to=2026-11-21&product_id=…&top=5`
 Returns count by urgency, the top negative aspects with counts, and daily negative-share per aspect.
+Response:
+```json
+{
+  "from": "2026-11-01", "to": "2026-11-21", "product_id": null, "timezone": "Asia/Ho_Chi_Minh",
+  "reviews": 20,
+  "urgency": { "low": 13, "medium": 6, "high": 1 },
+  "top_negative_aspects": [ { "aspect": "BATTERY", "negative": 2, "mentions": 3 } ],
+  "daily": [ { "date": "2026-11-02", "aspect": "BATTERY", "mentions": 3, "negative": 1, "negative_share": 0.3333 } ]
+}
+```
+Decided in T16 (2026-12-09):
+- Each review counts once, with its latest analysis (a review can have several: another
+  model, prompt version or few-shot strategy). Reviews without an analysis are not counted.
+- Days are Vietnamese calendar days (`Asia/Ho_Chi_Minh`, fixed); the date is when the review
+  was received (`reviews.created_at`). `from` and `to` are required and inclusive, `to >= from`,
+  at most 366 days.
+- `product_id` (optional, 1–100 characters) filters to one product. `top` (1–10, default 5)
+  limits the ranking, which is ordered by negative mentions, then aspect name; aspects with no
+  negative mention are left out. `daily` lists only days and aspects with a mention, sorted
+  by date then aspect; `negative_share` is rounded to 4 decimals.
+- Unknown query parameters are `422`, like unknown body fields.
+- All aggregates are computed in SQL (`db/queries.py`): three queries over one CTE.
 
 ### Errors
 JSON body `{ "error": { "code": "...", "message": "...", "request_id": "..." } }`.
