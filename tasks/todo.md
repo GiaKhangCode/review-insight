@@ -173,10 +173,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
 
 ## Phase 4: Evaluate for real
 
-- [ ] **T18: Hand-labelled urgency/routing set and adversarial set** (S) · 🧑 you label · can start after T4
+- [x] **T18: Hand-labelled urgency/routing set and adversarial set** (S) · 🧑 you label · can start after T4
   - Acceptance: export 130 reviews from `test_500` to a CSV, label them in a spreadsheet using the SPEC §4.2 rubric, then convert to `evals/data/urgency_routing_gold.jsonl` · plus 20 adversarial reviews (prompt injection, teencode, emoji-only, mixed languages) · a note on ambiguous cases and how you decided
   - Verify: schema-validated by a test · distribution of labels reported
   - Files: `scripts/export_for_labeling.py`, `evals/data/*.jsonl`, `evals/LABELING.md`
+  - Result (2026-12-09): `evals/gold.py` (`GoldLabel`: ViSFD rows refuse text), `scripts/export_for_labeling.py` (26 per star from `test_500`, shuffled, UTF-8 BOM, never overwrites), `scripts/import_labels.py` (all problems listed with their row, nothing written until fixed). 150 rows labelled by hand: 130 ViSFD + 20 adversarial; urgency 36/71/43 (low/medium/high), route 107 product / 4 customer_service / 3 sales_pricing / 36 none. On review, 21 rows labelled by star rating rather than content were relabelled `medium` (rule 2 clarified); decisions in `evals/LABELING.md`. Service and pricing routes are too rare for per-class scores.
   - 💡 annotation guidelines, label quality
 
 - [ ] **T19: Full experiment matrix** (M) · deps: T10, T18

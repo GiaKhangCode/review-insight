@@ -115,5 +115,11 @@ Train reviews shown as few-shot examples only go into prompts sent to Gemini. Th
 back in an API response: the only free text in a response is `evidence`, which must be a
 substring of the request's own review (grounding check).
 
+The hand-labelled urgency/routing set (T18) is labelled in `data/labeling/urgency_routing.csv`
+(gitignored: it shows the review text). The committed `evals/data/urgency_routing_gold.jsonl`
+holds only the test index and the labels of each ViSFD review; `evals/gold.py` refuses a ViSFD
+row that carries text. Its 20 adversarial reviews were written for this project and are
+committed with their text.
+
 Rules: Langfuse datasets and traces are never made public (no public trace links, no shared
 datasets); the git repository never contains review text, only indices and aggregate metrics.
