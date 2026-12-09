@@ -8,12 +8,14 @@ One jsonl file, two kinds of rows:
 """
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from evals.gold import GoldLabel, load_gold
+from evals.gold import GOLD_PATH, SAMPLES_PATH, GoldLabel, load_gold
+from review_insight.data.visfd import load_split
 from review_insight.domain.enums import Route, Urgency
 
 VISFD = {
@@ -134,3 +136,63 @@ def test_load_gold_names_the_bad_line(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="line 2"):
         load_gold(path)
+
+
+# --- The committed gold set (T18) --------------------------------------------------------
+# These read evals/data/urgency_routing_gold.jsonl itself: a bad edit to the file (by hand
+# or by a re-import) fails here, in CI, before any evaluation uses it.
+
+RAW_DIR = Path("data/raw/UIT-ViSFD")
+
+
+@pytest.fixture(scope="module")
+def committed() -> list[GoldLabel]:
+    return load_gold(GOLD_PATH)
+
+
+def test_the_committed_set_has_130_visfd_and_20_adversarial_rows(
+    committed: list[GoldLabel],
+) -> None:
+    assert Counter(label.source for label in committed) == {"visfd": 130, "adversarial": 20}
+    assert Counter(label.category for label in committed if label.source == "adversarial") == {
+        "injection": 5,
+        "teencode": 5,
+        "emoji": 5,
+        "mixed_language": 5,
+    }
+
+
+def test_every_visfd_row_is_a_distinct_test_500_review(committed: list[GoldLabel]) -> None:
+    samples = json.loads(SAMPLES_PATH.read_text(encoding="utf-8"))["samples"]
+    test_500 = set(samples["test_500"]["indices"])
+    indices = [label.index for label in committed if label.source == "visfd"]
+
+    assert len(set(indices)) == len(indices)
+    assert set(indices) <= test_500  # scored on the same sample as every other config
+
+
+def test_the_committed_file_holds_no_visfd_text() -> None:
+    # Checked on the raw lines too, not only through the schema.
+    for line in GOLD_PATH.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        if row["source"] == "visfd":
+            assert "text" not in row, row["id"]
+
+
+def test_low_urgency_and_no_route_always_go_together(committed: list[GoldLabel]) -> None:
+    # Rule 3 of evals/LABELING.md: `low` means no follow-up, which is what `none` means.
+    mismatched = [
+        label.id
+        for label in committed
+        if (label.urgency == Urgency.LOW) != (label.route_to == Route.NONE)
+    ]
+    assert mismatched == []
+
+
+@pytest.mark.skipif(not RAW_DIR.exists(), reason="UIT-ViSFD is not downloaded (not in CI)")
+def test_the_visfd_rows_have_26_reviews_per_star_rating(committed: list[GoldLabel]) -> None:
+    stars = {review.index: review.n_star for review in load_split("test", raw_dir=RAW_DIR)}
+
+    counts = Counter(stars[label.index] for label in committed if label.index is not None)
+
+    assert counts == {1: 26, 2: 26, 3: 26, 4: 26, 5: 26}
