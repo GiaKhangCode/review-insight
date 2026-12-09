@@ -128,6 +128,14 @@ ViSFD has no urgency or routing labels, so we create **150 reviews** (sampled fr
 
 **Routing**: `product` (hardware or software aspects) · `customer_service` (service, delivery, accessories, warranty) · `sales_pricing` (price, promotion) · `none` (no action needed). When several apply, route by the highest-urgency issue.
 
+Built in T18 (2026-12-09): 130 ViSFD rows (26 per star rating from `test_500`, seed 42) and 20
+adversarial rows (5 each: prompt injection, teencode, emoji-only, mixed languages). ViSFD rows
+store the test index and labels only, never the text. The labelling guide, the decision rules
+for hard cases, the decision log and the label distribution are in `evals/LABELING.md`.
+Distribution: urgency 36 low / 71 medium / 43 high; route 107 product, 4 customer_service,
+3 sales_pricing, 36 none. Service and pricing routes have too few rows for a reliable
+per-class score.
+
 ### 4.3 Database schema (Postgres)
 
 ```
