@@ -85,6 +85,14 @@ class Settings(BaseSettings):
     # Capped at 50: each in-flight item holds a model call and a DB connection.
     batch_concurrency: int = Field(default=5, ge=1, le=50)
 
+    # --- CORS and rate limiting (T17) ---
+    # Browser origins allowed to call the API, as CORS_ORIGINS=https://a.example,http://...
+    # Empty = no cross-origin call. CORS only tells browsers what they may read; the API is
+    # protected by X-API-Key and the rate limit, which curl and scripts cannot skip.
+    cors_origins: Annotated[tuple[str, ...], NoDecode] = ()
+    # Requests per minute per API key on /v1 (token bucket, burst = the same number).
+    rate_limit_per_minute: int = Field(default=60, ge=1, le=10_000)
+
     @field_validator("google_api_key", "langfuse_public_key", "langfuse_secret_key", mode="before")
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
@@ -109,6 +117,27 @@ class Settings(BaseSettings):
     def _split_api_keys(cls, value: object) -> object:
         if isinstance(value, str):
             return tuple(key.strip() for key in value.split(",") if key.strip())
+        return value
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_cors_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(origin.strip() for origin in value.split(",") if origin.strip())
+        return value
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _cors_origins_are_exact(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for origin in value:
+            if origin == "*":
+                raise ValueError("CORS_ORIGINS must list explicit origins, not *")
+            parts = urlsplit(origin)
+            if parts.scheme not in {"http", "https"} or not parts.netloc:
+                raise ValueError(f"CORS origin {origin!r} needs an http:// or https:// scheme")
+            if parts.path or parts.query or parts.fragment:
+                # Browsers send `Origin: https://site` with no slash: anything more never matches.
+                raise ValueError(f"CORS origin {origin!r} must have no path (not even a /)")
         return value
 
     @field_validator("fewshot_static_indices", mode="before")
