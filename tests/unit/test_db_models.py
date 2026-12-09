@@ -10,10 +10,12 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateTable
 
 from review_insight.db.models import (
+    BATCH_ITEM_ERRORS,
     FEWSHOT_STRATEGIES,
     Analysis,
     AnalysisAspect,
     Base,
+    BatchItem,
     BatchJob,
     FewshotExample,
     JobStatus,
@@ -48,12 +50,14 @@ def test_the_spec_tables_exist() -> None:
         "analyses",
         "analysis_aspects",
         "batch_jobs",
+        "batch_items",  # T15: one row per review of a batch job
         "fewshot_examples",  # T13b: the private example pool
     }
     assert Review.__tablename__ == "reviews"
     assert Analysis.__tablename__ == "analyses"
     assert AnalysisAspect.__tablename__ == "analysis_aspects"
     assert BatchJob.__tablename__ == "batch_jobs"
+    assert BatchItem.__tablename__ == "batch_items"
     assert FewshotExample.__tablename__ == "fewshot_examples"
 
 
@@ -77,6 +81,7 @@ def test_the_spec_tables_exist() -> None:
             "batch_jobs",
             {"id", "status", "total", "succeeded", "failed", "created_at", "finished_at"},
         ),
+        ("batch_items", {"job_id", "position", "analysis_id", "error_code"}),
         (
             "fewshot_examples",
             {"review_index", "text", "n_star", "labels", "embedding", "embedding_model"},
@@ -95,6 +100,7 @@ def test_columns_match_the_spec(table: str, columns: set[str]) -> None:
         ("analyses", {"langfuse_trace_id"}),  # tracing may be off (no Langfuse keys)
         ("analysis_aspects", set()),
         ("batch_jobs", {"finished_at"}),
+        ("batch_items", {"analysis_id", "error_code"}),  # both NULL while pending
         ("fewshot_examples", set()),
     ],
 )
@@ -188,6 +194,7 @@ def test_insights_filters_are_indexed() -> None:
         ("analysis_aspects", "aspect", [a.value for a in Aspect]),
         ("analysis_aspects", "sentiment", [s.value for s in Sentiment]),
         ("batch_jobs", "status", [s.value for s in JobStatus]),
+        ("batch_items", "error_code", list(BATCH_ITEM_ERRORS)),
     ],
 )
 def test_label_columns_only_accept_their_label_set(
@@ -259,3 +266,51 @@ def test_the_example_pool_types() -> None:
 )
 def test_the_example_pool_is_checked(name: str, fragment: str) -> None:
     assert fragment in _checks("fewshot_examples")[name]
+
+
+# --- Batch items (T15) -------------------------------------------------------------------
+
+
+def test_a_batch_item_is_keyed_by_job_and_position() -> None:
+    # The position in the request: results come back in the order they were sent.
+    primary_key = _table("batch_items").primary_key
+    assert [c.name for c in primary_key.columns] == ["job_id", "position"]
+    assert _table("batch_items").c.position.autoincrement is False
+
+
+def _foreign_key(table: str, column: str) -> ForeignKeyConstraint:
+    [fk] = [
+        c
+        for c in _table(table).constraints
+        if isinstance(c, ForeignKeyConstraint) and c.column_keys == [column]
+    ]
+    return fk
+
+
+def test_batch_items_are_deleted_with_their_job() -> None:
+    fk = _foreign_key("batch_items", "job_id")
+    assert fk.elements[0].target_fullname == "batch_jobs.id"
+    assert fk.ondelete == "CASCADE"
+
+
+def test_a_successful_item_points_at_its_analysis() -> None:
+    # The result is not copied: a cached analysis is shared by every job that sent the text.
+    fk = _foreign_key("batch_items", "analysis_id")
+    assert fk.elements[0].target_fullname == "analyses.id"
+
+
+def test_batch_item_error_codes_are_the_api_error_codes() -> None:
+    # Same codes as the error envelope (SPEC §5), so a client handles them the same way.
+    assert BATCH_ITEM_ERRORS == ("llm_unavailable", "llm_invalid_output", "internal_error")
+
+
+@pytest.mark.parametrize(
+    ("name", "fragment"),
+    [
+        ("ck_batch_items_position", "position >= 0"),
+        # Pending (both NULL), succeeded (analysis_id) or failed (error_code): never both.
+        ("ck_batch_items_outcome", "analysis_id IS NULL OR error_code IS NULL"),
+    ],
+)
+def test_batch_items_are_checked(name: str, fragment: str) -> None:
+    assert fragment in _checks("batch_items")[name]

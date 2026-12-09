@@ -10,7 +10,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
-APP_TABLES = {"reviews", "analyses", "analysis_aspects", "batch_jobs", "fewshot_examples"}
+APP_TABLES = {
+    "reviews",
+    "analyses",
+    "analysis_aspects",
+    "batch_jobs",
+    "batch_items",
+    "fewshot_examples",
+}
 
 
 def _tables(url: str) -> set[str]:
