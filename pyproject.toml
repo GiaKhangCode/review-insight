@@ -1,6 +1,6 @@
 [project]
 name = "review-insight"
-version = "0.0.1"
+version = "0.2.0"
 description = "LLM-powered aspect-based sentiment, urgency and routing for Vietnamese e-commerce reviews."
 readme = "README.md"
 license = "MIT"
