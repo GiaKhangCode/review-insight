@@ -7,12 +7,19 @@ import uuid
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from review_insight.db import repositories as repo
-from review_insight.db.models import Analysis, AnalysisAspect, BatchJob, JobStatus, Review
+from review_insight.db.models import (
+    Analysis,
+    AnalysisAspect,
+    BatchItem,
+    BatchJob,
+    JobStatus,
+    Review,
+)
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.pricing import TokenUsage
@@ -219,18 +226,78 @@ async def test_the_database_rejects_a_malformed_text_hash(session: AsyncSession)
 # --- Batch jobs --------------------------------------------------------------------------
 
 
-async def test_a_new_batch_job_is_pending_with_zero_counts(session: AsyncSession) -> None:
-    job = await repo.create_batch_job(session, total=20)
+async def _items(session: AsyncSession, job_id: uuid.UUID) -> list[tuple[int, object, object]]:
+    rows = await session.execute(
+        select(BatchItem.position, BatchItem.analysis_id, BatchItem.error_code)
+        .where(BatchItem.job_id == job_id)
+        .order_by(BatchItem.position)
+    )
+    return [tuple(row) for row in rows]
+
+
+async def _job(session: AsyncSession, job_id: uuid.UUID) -> BatchJob:
+    found = await repo.get_batch_job(session, job_id)
+    assert found is not None
+    return found
+
+
+async def test_a_new_batch_job_is_pending_with_one_pending_item_per_review(
+    session: AsyncSession,
+) -> None:
+    job = await repo.create_batch_job(session, total=3)
     await session.commit()
 
-    found = await repo.get_batch_job(session, job.id)
-    assert found is not None
-    assert (found.status, found.total, found.succeeded, found.failed) == ("pending", 20, 0, 0)
+    found = await _job(session, job.id)
+    assert (found.status, found.total, found.succeeded, found.failed) == ("pending", 3, 0, 0)
     assert found.finished_at is None
+    # Positions follow the request order; pending = no analysis and no error yet.
+    assert await _items(session, job.id) == [(0, None, None), (1, None, None), (2, None, None)]
 
 
 async def test_an_unknown_batch_job_is_none(session: AsyncSession) -> None:
     assert await repo.get_batch_job(session, uuid.uuid4()) is None
+
+
+async def test_completing_an_item_stores_its_outcome_and_counts_it(
+    session: AsyncSession,
+) -> None:
+    review = await repo.get_or_create_review(session, text=TEXT, source="batch")
+    analysis = await _save(session, review)
+    job = await repo.create_batch_job(session, total=2)
+
+    assert await repo.complete_batch_item(session, job.id, 0, analysis_id=analysis.id)
+    assert await repo.complete_batch_item(session, job.id, 1, error_code="llm_unavailable")
+    await session.commit()
+
+    assert await _items(session, job.id) == [(0, analysis.id, None), (1, None, "llm_unavailable")]
+    found = await _job(session, job.id)
+    assert (found.succeeded, found.failed) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [{}, {"analysis_id": uuid.uuid4(), "error_code": "internal_error"}],
+    ids=["neither", "both"],
+)
+async def test_an_item_ends_with_exactly_one_outcome(
+    session: AsyncSession, outcome: dict[str, object]
+) -> None:
+    job = await repo.create_batch_job(session, total=1)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        await repo.complete_batch_item(session, job.id, 0, **outcome)  # type: ignore[arg-type]
+
+
+async def test_completing_an_item_twice_counts_it_once(session: AsyncSession) -> None:
+    # A retried write must not inflate the counters: only a pending item is completed.
+    job = await repo.create_batch_job(session, total=1)
+
+    assert await repo.complete_batch_item(session, job.id, 0, error_code="internal_error")
+    assert not await repo.complete_batch_item(session, job.id, 0, error_code="llm_unavailable")
+    await session.commit()
+
+    assert await _items(session, job.id) == [(0, None, "internal_error")]
+    assert (await _job(session, job.id)).failed == 1
 
 
 async def test_concurrent_item_results_are_all_counted(
@@ -239,43 +306,72 @@ async def test_concurrent_item_results_are_all_counted(
     # Workers finish items at the same time. A read-modify-write in Python would lose
     # updates; UPDATE ... SET succeeded = succeeded + 1 is atomic in the database.
     async with session_factory() as session:
+        review = await repo.get_or_create_review(session, text=TEXT, source="batch")
+        analysis = await _save(session, review)
         job = await repo.create_batch_job(session, total=20)
         await repo.start_batch_job(session, job.id)
         await session.commit()
 
-    async def record(ok: bool) -> None:
+    async def complete(position: int) -> None:
         async with session_factory() as session:
-            await repo.record_batch_item(session, job.id, ok=ok)
+            if position % 10 == 0:
+                await repo.complete_batch_item(
+                    session, job.id, position, error_code="internal_error"
+                )
+            else:
+                await repo.complete_batch_item(session, job.id, position, analysis_id=analysis.id)
             await session.commit()
 
-    await asyncio.gather(*(record(ok=i % 10 != 0) for i in range(20)))
+    await asyncio.gather(*(complete(position) for position in range(20)))
 
     async with session_factory() as session:
-        found = await repo.get_batch_job(session, job.id)
-        assert found is not None
+        found = await _job(session, job.id)
         assert (found.status, found.succeeded, found.failed) == ("running", 18, 2)
+
+
+async def test_the_item_and_its_count_are_one_transaction(session: AsyncSession) -> None:
+    # The caller rolls back: neither the item outcome nor the counter may survive alone.
+    job_id = (await repo.create_batch_job(session, total=1)).id  # rollback expires `job`
+    await session.commit()
+
+    await repo.complete_batch_item(session, job_id, 0, error_code="internal_error")
+    await session.rollback()
+
+    assert await _items(session, job_id) == [(0, None, None)]
+    assert (await _job(session, job_id)).failed == 0
+
+
+async def test_the_database_rejects_an_item_with_two_outcomes(session: AsyncSession) -> None:
+    review = await repo.get_or_create_review(session, text=TEXT, source="batch")
+    analysis = await _save(session, review)
+    job = await repo.create_batch_job(session, total=1)
+
+    with pytest.raises(IntegrityError, match="ck_batch_items_outcome"):
+        await session.execute(
+            update(BatchItem)
+            .where(BatchItem.job_id == job.id)
+            .values(analysis_id=analysis.id, error_code="internal_error")
+        )
+
+
+async def test_counts_cannot_exceed_the_total(session: AsyncSession) -> None:
+    job = await repo.create_batch_job(session, total=1)
+
+    with pytest.raises(IntegrityError, match="ck_batch_jobs_counts"):
+        await session.execute(update(BatchJob).where(BatchJob.id == job.id).values(failed=2))
 
 
 async def test_finishing_a_job_marks_it_completed(session: AsyncSession) -> None:
     job = await repo.create_batch_job(session, total=1)
     await repo.start_batch_job(session, job.id)
-    await repo.record_batch_item(session, job.id, ok=False)
+    await repo.complete_batch_item(session, job.id, 0, error_code="llm_invalid_output")
     await repo.finish_batch_job(session, job.id)
     await session.commit()
 
-    found = await repo.get_batch_job(session, job.id)
-    assert found is not None
+    found = await _job(session, job.id)
     # Completed even though its only item failed: the job ran to the end.
     assert (found.status, found.failed) == (JobStatus.COMPLETED, 1)
     assert found.finished_at is not None
-
-
-async def test_counts_cannot_exceed_the_total(session: AsyncSession) -> None:
-    job = await repo.create_batch_job(session, total=1)
-    await repo.record_batch_item(session, job.id, ok=True)
-
-    with pytest.raises(IntegrityError, match="ck_batch_jobs_counts"):
-        await repo.record_batch_item(session, job.id, ok=True)
 
 
 async def test_jobs_interrupted_by_a_restart_are_marked_failed(session: AsyncSession) -> None:
@@ -293,3 +389,49 @@ async def test_jobs_interrupted_by_a_restart_are_marked_failed(session: AsyncSes
     assert count == 2
     statuses = dict((await session.execute(select(BatchJob.id, BatchJob.status))).all())
     assert statuses == {pending.id: "failed", running.id: "failed", done.id: "completed"}
+
+
+async def test_results_are_listed_in_request_order_one_page_at_a_time(
+    session: AsyncSession,
+) -> None:
+    review = await repo.get_or_create_review(session, text=TEXT, source="batch")
+    analysis = await _save(session, review)
+    job = await repo.create_batch_job(session, total=5)
+    await repo.complete_batch_item(session, job.id, 1, analysis_id=analysis.id)
+    await repo.complete_batch_item(session, job.id, 2, error_code="llm_unavailable")
+    await session.commit()
+
+    page = await repo.list_batch_results(session, job.id, offset=1, limit=3)
+
+    assert [item.position for item in page] == [1, 2, 3]
+    succeeded, failed, pending = page
+    assert succeeded.error_code is None
+    assert succeeded.analysis is not None
+    assert AnalysisResult.model_validate(succeeded.analysis.result) == RESULT
+    assert (failed.analysis, failed.error_code) == (None, "llm_unavailable")
+    assert (pending.analysis, pending.error_code) == (None, None)
+
+
+async def test_a_page_past_the_end_is_empty(session: AsyncSession) -> None:
+    job = await repo.create_batch_job(session, total=2)
+
+    assert await repo.list_batch_results(session, job.id, offset=2, limit=10) == []
+
+
+async def test_results_belong_to_their_own_job(session: AsyncSession) -> None:
+    mine = await repo.create_batch_job(session, total=2)
+    await repo.create_batch_job(session, total=3)
+
+    page = await repo.list_batch_results(session, mine.id, offset=0, limit=10)
+
+    assert [item.position for item in page] == [0, 1]
+
+
+async def test_deleting_a_job_deletes_its_items(session: AsyncSession) -> None:
+    job = await repo.create_batch_job(session, total=2)
+    await session.commit()
+
+    await session.execute(delete(BatchJob).where(BatchJob.id == job.id))
+    await session.commit()
+
+    assert await _count(session, BatchItem) == 0

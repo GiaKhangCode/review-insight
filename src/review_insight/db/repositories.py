@@ -5,7 +5,8 @@ transaction, so several repository calls succeed or fail together.
 
 Concurrency is left to the database, never to a Python check-then-act:
 - `INSERT ... ON CONFLICT DO NOTHING` for "create unless it exists" (reviews, analyses);
-- `UPDATE ... SET n = n + 1` for counters (batch jobs).
+- `UPDATE ... SET n = n + 1` for counters (batch jobs);
+- `UPDATE ... WHERE <still pending>` so a batch item is completed (and counted) once.
 """
 
 import hashlib
@@ -27,6 +28,7 @@ from review_insight.data.visfd import AspectLabel, GoldReview
 from review_insight.db.models import (
     Analysis,
     AnalysisAspect,
+    BatchItem,
     BatchJob,
     FewshotExample,
     JobStatus,
@@ -171,9 +173,15 @@ async def save_analysis(
 
 
 async def create_batch_job(session: AsyncSession, *, total: int) -> BatchJob:
+    """A pending job with one pending item per review, at positions 0..total-1."""
     job = BatchJob(total=total, status=JobStatus.PENDING.value, succeeded=0, failed=0)
     session.add(job)
     await session.flush()  # INSERT now; server defaults (created_at) come back via RETURNING
+    if total:
+        # One multi-row INSERT (executemany), not `total` ORM objects in the session.
+        await session.execute(
+            insert(BatchItem), [{"job_id": job.id, "position": i} for i in range(total)]
+        )
     return job
 
 
@@ -191,12 +199,73 @@ async def start_batch_job(session: AsyncSession, job_id: uuid.UUID) -> None:
     )
 
 
-async def record_batch_item(session: AsyncSession, job_id: uuid.UUID, *, ok: bool) -> None:
-    """Count one finished item. Atomic in the database, so concurrent workers lose nothing."""
-    column = BatchJob.succeeded if ok else BatchJob.failed
+async def complete_batch_item(
+    session: AsyncSession,
+    job_id: uuid.UUID,
+    position: int,
+    *,
+    analysis_id: uuid.UUID | None = None,
+    error_code: str | None = None,
+) -> bool:
+    """Store one item's outcome and count it on its job, in the caller's transaction.
+
+    Give exactly one of `analysis_id` (succeeded) or `error_code` (failed). Only a pending
+    item is completed: a second call changes nothing and returns False, so a retried
+    write never counts an item twice.
+    """
+    if (analysis_id is None) == (error_code is None):
+        raise ValueError("give exactly one of analysis_id or error_code")
+    result = await session.execute(
+        update(BatchItem)
+        .where(
+            BatchItem.job_id == job_id,
+            BatchItem.position == position,
+            BatchItem.analysis_id.is_(None),
+            BatchItem.error_code.is_(None),
+        )
+        .values(analysis_id=analysis_id, error_code=error_code)
+    )
+    if cast(CursorResult[Any], result).rowcount == 0:
+        return False
+    # Atomic in the database, so concurrent workers lose no count.
+    column = BatchJob.succeeded if analysis_id is not None else BatchJob.failed
     await session.execute(
         update(BatchJob).where(BatchJob.id == job_id).values({column: column + 1})
     )
+    return True
+
+
+@dataclass(frozen=True)
+class BatchItemResult:
+    """One item as GET /v1/batch/{id}/results shows it. Both None: still pending."""
+
+    position: int
+    analysis: Analysis | None
+    error_code: str | None
+
+
+async def list_batch_results(
+    session: AsyncSession, job_id: uuid.UUID, *, offset: int, limit: int
+) -> list[BatchItemResult]:
+    """Items `offset`..`offset + limit - 1` of a job, in request order.
+
+    Positions are contiguous from 0, so the page is a range on the primary key
+    (job_id, position): an index range scan, not OFFSET's read-and-discard.
+    """
+    rows = await session.execute(
+        select(BatchItem.position, BatchItem.error_code, Analysis)
+        .outerjoin(Analysis, Analysis.id == BatchItem.analysis_id)
+        .where(
+            BatchItem.job_id == job_id,
+            BatchItem.position >= offset,
+            BatchItem.position < offset + limit,
+        )
+        .order_by(BatchItem.position)
+    )
+    return [
+        BatchItemResult(position=position, analysis=analysis, error_code=error_code)
+        for position, error_code, analysis in rows
+    ]
 
 
 async def finish_batch_job(session: AsyncSession, job_id: uuid.UUID) -> None:

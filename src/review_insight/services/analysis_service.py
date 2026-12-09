@@ -30,6 +30,7 @@ AnalyzeFn = Callable[[str], Awaitable[tuple[Analysis, str | None]]]
 @dataclass(frozen=True, slots=True)
 class AnalyzeOutcome:
     review_id: uuid.UUID
+    analysis_id: uuid.UUID  # the stored row: what a batch item points at (T15)
     result: AnalysisResult
     model: str  # the model that served the stored answer (the fallback, if it was used)
     prompt_version: int
@@ -68,6 +69,7 @@ class AnalysisService:
             # No model call: no model time for this request, and no trace to point at.
             return AnalyzeOutcome(
                 review_id=hit.review_id,
+                analysis_id=hit.id,
                 result=AnalysisResult.model_validate(hit.result),
                 model=hit.model,
                 prompt_version=hit.prompt_version,
@@ -102,6 +104,7 @@ class AnalysisService:
 
         return AnalyzeOutcome(
             review_id=review.id,
+            analysis_id=stored.id,  # the row that won, if an identical request saved first
             # The answer is what is stored: if an identical request saved first, its answer
             # wins, so the API agrees with the database (and with /insights).
             result=AnalysisResult.model_validate(stored.result),

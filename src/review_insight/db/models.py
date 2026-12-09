@@ -38,6 +38,9 @@ from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 # Few-shot strategy that produced an analysis; "none" = zero-shot. Part of the cache key.
 FEWSHOT_STRATEGIES = ("none", "static", "dynamic")
 
+# Why a batch item failed: the same codes as the API error envelope (SPEC §5).
+BATCH_ITEM_ERRORS = ("llm_unavailable", "llm_invalid_output", "internal_error")
+
 
 class JobStatus(StrEnum):
     """Batch job lifecycle (T15). `completed` even if some items failed: see `failed`."""
@@ -170,6 +173,30 @@ class BatchJob(Base):
     failed: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = _created_at()
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BatchItem(Base):
+    """One review of a batch job (T15): pending, succeeded (analysis_id) or failed (error_code).
+
+    The review text is not stored here: it lives in `reviews` once analysed, and a pending
+    item's text is only in memory (jobs in progress are lost on restart, SPEC §5).
+    """
+
+    __tablename__ = "batch_items"
+    __table_args__ = (
+        _one_of("error_code", BATCH_ITEM_ERRORS),
+        CheckConstraint("position >= 0", name="position"),
+        CheckConstraint("analysis_id IS NULL OR error_code IS NULL", name="outcome"),
+    )
+
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("batch_jobs.id", ondelete="CASCADE"), primary_key=True
+    )
+    # Index in the request: results are returned in the order they were sent.
+    position: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    # Not a copy: a cached analysis is shared by every job that sent the same text.
+    analysis_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("analyses.id"))
+    error_code: Mapped[str | None] = mapped_column(Text)
 
 
 class FewshotExample(Base):

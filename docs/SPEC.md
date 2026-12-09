@@ -142,6 +142,8 @@ analysis_aspects (analysis_id fk, aspect text, sentiment text,       -- flattene
                   pk(analysis_id, aspect))
 batch_jobs       (id uuid pk, status text, total int, succeeded int, failed int,
                   created_at timestamptz, finished_at timestamptz null)
+batch_items      (job_id fk, position int, analysis_id fk null,      -- one row per review
+                  error_code text null, pk(job_id, position))        --   of a batch job (T15)
 ```
 
 Decided in T11 (2026-12-05):
@@ -156,6 +158,15 @@ Decided in T11 (2026-12-05):
 - Row level security is enabled on every table, with no policy: Supabase exposes the public
   schema through its Data API to anyone holding the anon key, and RLS denies those roles
   everything. The app connects as the table owner, which RLS does not restrict.
+
+Decided in T15 (2026-12-09):
+- A batch item is pending (`analysis_id` and `error_code` both NULL), succeeded
+  (`analysis_id`) or failed (`error_code`); a CHECK forbids both. `error_code` is one of
+  `llm_unavailable | llm_invalid_output | internal_error`, the API's error codes.
+- An item points at its analysis instead of copying it: a text already analysed (cache) or
+  sent twice in one batch shares one `analyses` row. The review text of a pending item is
+  only in memory. Completing an item and counting it on its job is one transaction, and
+  only a pending item is completed, so a retried write never counts twice.
 
 ---
 
@@ -187,7 +198,26 @@ Validation: `text` is 1–2,000 characters after trimming; `evidence` must be a 
 `source` defaults to `"api"` (1–50 characters), `product_id` is optional (up to 100); unknown fields are rejected. The response carries `X-Trace-ID` when Langfuse tracing is on. The review is stored only when the analysis is accepted: a 502 or 503 stores nothing. `meta.model` is the model that produced the stored answer (the fallback, if it was used); `meta.latency_ms` is this request's model time. An identical review (same normalized text, primary model, prompt version and few-shot strategy) is answered from storage with `meta.cached: true`, `latency_ms: 0` and no `X-Trace-ID`; answers from the fallback model are not reused (T14). `FEWSHOT_STRATEGY` selects zero-shot, static or dynamic examples; the prompt under `PROMPT_LABEL` must match it (zero-shot v2 or few-shot v3), or the app refuses to start. The example pool (train reviews and their embeddings) is loaded at startup from the private table `fewshot_examples`, in chunks. A dynamic selection that fails or takes over 5 s degrades to the static examples; such answers are stored with `fewshot = "static"` and not reused for dynamic cache lookups (T13b).
 
 ### `POST /v1/batch` → `202 { "job_id": "…" }`; `GET /v1/batch/{job_id}` → status, counts, and a results URL when done
-Concurrency is bounded by an `asyncio.Semaphore` (`BATCH_CONCURRENCY`, default 5). Jobs run in-process. **Known limitation:** jobs in progress are lost on restart and marked `failed` at startup. This is documented, not hidden.
+Request: `{ "items": [ { "text": "…", "source": "…", "product_id": "…" }, … ] }`, 1–1,000 items,
+each validated like a `/v1/analyze` body; one invalid item rejects the whole batch with `422`
+(the message names it, e.g. `body.items.1.text`) and nothing is stored. The `202` carries a
+`Location: /v1/batch/{job_id}` header. Without a configured model the batch is `503 llm_unavailable`.
+
+`GET /v1/batch/{job_id}` returns `job_id, status, total, succeeded, failed, created_at,
+finished_at, results_url`; `results_url` is set once the job has ended (`completed` or
+`failed`). A job is `completed` when it ran to the end, even if some items failed; their
+count is in `failed`. Unknown job: `404 not_found`.
+
+`GET /v1/batch/{job_id}/results?offset=0&limit=100` (`limit` 1–1,000) returns the items in
+request order: `{ job_id, total, offset, limit, next_offset, items: [ { position, status,
+result, error_code } ] }`. `status` is `succeeded | failed | pending`; `result` holds
+`review_id, aspects, urgency, route_to, model, prompt_version`; `next_offset` is `null` on
+the last page.
+
+Every item goes through the same service as `/v1/analyze` (cache included). Concurrency is
+bounded by one `asyncio.Semaphore` shared by all jobs (`BATCH_CONCURRENCY`, default 5, 1–50).
+Jobs run in-process. **Known limitation:** jobs in progress are lost on restart and marked
+`failed` at startup. This is documented, not hidden.
 
 ### `GET /v1/insights?from=2026-11-01&to=2026-11-21&product_id=…`
 Returns count by urgency, the top negative aspects with counts, and daily negative-share per aspect.

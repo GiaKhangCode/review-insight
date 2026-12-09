@@ -144,11 +144,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - 💡 caching and idempotency for LLM calls
   - Result (2026-12-05): key = (hash of the normalized text, model, prompt_version, fewshot); only the primary model's answers are reused (a fallback answer is stored but the next identical request tries the primary again); failures are never cached. A hit returns `cached: true`, `latency_ms: 0` and no `X-Trace-ID`. Two concurrent identical misses still store one review and one analysis (tested with a gate that holds both requests in the model call). Measured against real Gemini: miss 1.45 s, hits 19 and 22 ms end to end.
 
-- [ ] **T15: Batch jobs** (M) · deps: T14
+- [x] **T15: Batch jobs** (M) · deps: T14
   - Acceptance: `POST /v1/batch` (≤1,000 items) → 202 + `job_id` · background processing bounded by `BATCH_CONCURRENCY` · per-item failure does not fail the job · `GET /v1/batch/{id}` shows status and counts · on startup, `running` jobs are marked `failed`
   - Verify: integration test with 20 items, 2 of them forced to fail · startup-recovery test
   - Files: `src/review_insight/api/batch.py`, `services/batch_service.py`, `tests/integration/test_batch.py`
   - 💡 concurrency control under rate limits
+  - Result (2026-12-09): table `batch_items` (migration `e2e6aca41d00`, RLS on, applied to local and Supabase) keeps each item's outcome, so `GET /v1/batch/{id}/results` pages them in request order. One semaphore for all jobs; item failures stored as `llm_unavailable` / `llm_invalid_output` / `internal_error`; `recover()` at startup, `shutdown()` cancels jobs before the engine closes. Tests: `test_batch_service.py`, `test_batch_api.py`. Real run (curl, Gemini 3.1, dynamic few-shot): 20 reviews in 7.5 s, 20/20 succeeded, $0.0085; the same batch again: 0.5 s, all from the cache.
 
 - [ ] **T16: `GET /v1/insights`** (S) · deps: T13
   - Acceptance: counts by urgency, top negative aspects and daily negative share per aspect, filtered by date and `product_id`, computed in SQL

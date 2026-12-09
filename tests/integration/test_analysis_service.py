@@ -61,6 +61,7 @@ async def test_an_accepted_analysis_is_returned_and_stored(
         review = await other.scalar(select(Review))
         row = await other.scalar(select(AnalysisRow))
         assert review is not None and row is not None
+        assert row.id == outcome.analysis_id  # a batch item points at this row (T15)
         assert (review.id, review.text, review.source, review.product_id) == (
             outcome.review_id,
             TEXT,
@@ -170,6 +171,7 @@ async def test_concurrent_misses_keep_one_review_and_the_first_answer(
 
     assert analyze.calls == 2  # both reached the model
     assert second.review_id == first.review_id
+    assert second.analysis_id == first.analysis_id  # both point at the stored row
     assert second.result == first.result == RESULT
     async with session_factory() as other:
         assert await _count(other, Review) == 1
