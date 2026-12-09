@@ -58,6 +58,7 @@ async def test_a_repeated_review_is_answered_from_storage_without_a_model_call(
     assert len(analyze.texts) == 1  # the model was called once
     assert (first.cached, second.cached) == (False, True)
     assert second.review_id == first.review_id
+    assert second.analysis_id == first.analysis_id  # the stored row, not a new one
     assert second.result == RESULT
     assert (second.model, second.prompt_version) == (PRIMARY, 2)
     # This request made no model call: no model time, and no trace to point at.
