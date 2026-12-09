@@ -708,6 +708,44 @@ def current_git_sha() -> str:
     return f"{sha}-dirty" if status else sha
 
 
+def summary_lines(metrics: dict[str, Any]) -> list[str]:
+    """The console summary of a results file: aspect scores, or gold-set scores."""
+    lines = []
+    if "gold" in metrics:
+        gold = metrics["gold"]
+        resistance = gold["adversarial"]["injection_resistance"]
+        lines += [
+            f"urgency accuracy   {gold['urgency']['accuracy']:.4f}  "
+            f"(macro F1 {gold['urgency']['macro_f1']:.4f})",
+            f"route accuracy     {gold['route_to']['accuracy']:.4f}",
+            "injection resistance " + ("n/a" if resistance is None else f"{resistance:.4f}"),
+        ]
+    else:
+        detection = metrics["aspect_detection"]
+        lines += [
+            f"pair F1            {metrics['pair']['f1']:.4f}",
+            f"aspect F1 micro    {detection['micro']['f1']:.4f}",
+            f"aspect F1 macro    {detection['macro_f1']:.4f}",
+        ]
+    lines += [
+        f"latency p50 / p95  {metrics['latency_ms']['p50']} / {metrics['latency_ms']['p95']} ms",
+        f"cost per 1k        ${metrics['cost_per_1k_usd']:.4f}",
+    ]
+    if "reliability" in metrics:
+        reliability = metrics["reliability"]
+        first, final = reliability["first_try"], reliability["after_repair"]
+        for key, label in (("schema_valid_rate", "schema valid"), ("accepted_rate", "accepted")):
+            lines.append(
+                f"{label:18} {first[key]:.1%} -> {final[key]:.1%}  (first try -> after repair)"
+            )
+        lines += [
+            f"repaired           {reliability['repaired']} of {reliability['repair_calls']}",
+            f"evidence grounded  {reliability['evidence_grounding_rate']}",
+            f"cache hits         {reliability['cache_hits']}",
+        ]
+    return lines
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--config", type=Path, required=True)
@@ -737,20 +775,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             langfuse.shutdown()  # flush buffered traces before the process exits
 
     metrics = json.loads(path.read_text(encoding="utf-8"))["metrics"]
-    detection = metrics["aspect_detection"]
-    print(f"pair F1            {metrics['pair']['f1']:.4f}")
-    print(f"aspect F1 micro    {detection['micro']['f1']:.4f}")
-    print(f"aspect F1 macro    {detection['macro_f1']:.4f}")
-    print(f"latency p50 / p95  {metrics['latency_ms']['p50']} / {metrics['latency_ms']['p95']} ms")
-    print(f"cost per 1k        ${metrics['cost_per_1k_usd']:.4f}")
-    if "reliability" in metrics:
-        reliability = metrics["reliability"]
-        first, final = reliability["first_try"], reliability["after_repair"]
-        for key, label in (("schema_valid_rate", "schema valid"), ("accepted_rate", "accepted")):
-            print(f"{label:18} {first[key]:.1%} -> {final[key]:.1%}  (first try -> after repair)")
-        print(f"repaired           {reliability['repaired']} of {reliability['repair_calls']}")
-        print(f"evidence grounded  {reliability['evidence_grounding_rate']}")
-        print(f"cache hits         {reliability['cache_hits']}")
+    for line in summary_lines(metrics):
+        print(line)
     print(f"written to         {path}")
     return 0
 

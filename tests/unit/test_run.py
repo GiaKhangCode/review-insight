@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import BaseMessage
 from pydantic import ValidationError
 
-from evals.run import RunConfig, load_config, run, score, select_reviews
+from evals.run import RunConfig, load_config, run, score, select_reviews, summary_lines
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.analyzer import RawCall
@@ -1053,3 +1053,28 @@ def test_the_gold_split_needs_an_llm(
     # TF-IDF predicts aspects only: it has no urgency or route to score.
     with pytest.raises(ValueError, match="urgency and routing"):
         _run_gold(config, tmp_path, raw_dir, samples_path)
+
+
+# --- Console summary ---------------------------------------------------------------------
+
+
+def test_the_summary_of_a_gold_run_shows_urgency_routing_and_injections(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    path = _run_gold(gemini_config, tmp_path, raw_dir, samples_path)
+
+    text = "\n".join(summary_lines(json.loads(path.read_text(encoding="utf-8"))["metrics"]))
+
+    assert "urgency accuracy" in text and "route accuracy" in text
+    assert "injection resistance" in text
+    assert "pair F1" not in text  # no aspect labels on the gold set
+
+
+def test_the_summary_of_an_aspect_run_shows_pair_f1(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    metrics = _run_gemini(gemini_config, tmp_path, raw_dir, samples_path)["metrics"]
+
+    text = "\n".join(summary_lines(metrics))  # type: ignore[arg-type]
+
+    assert "pair F1" in text and "schema valid" in text
