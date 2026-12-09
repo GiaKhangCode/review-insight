@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from langfuse import Langfuse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,6 +18,7 @@ from review_insight import __version__
 from review_insight.api import analyze, batch, health, insights
 from review_insight.api.errors import ErrorEnvelope, install_error_handlers
 from review_insight.api.middleware import RequestIdMiddleware
+from review_insight.api.ratelimit import TokenBucketLimiter
 from review_insight.config import Settings, get_settings
 from review_insight.db import repositories as repo
 from review_insight.db.repositories import FewshotPool
@@ -126,9 +128,24 @@ def create_app(
         responses={"default": {"model": ErrorEnvelope, "description": "Error"}},
     )
     app.state.settings = settings  # read by dependencies and probes (api/deps.py)
+    # One limiter per app: its buckets live as long as the process (api/ratelimit.py).
+    app.state.rate_limiter = TokenBucketLimiter(per_minute=settings.rate_limit_per_minute)
 
     install_error_handlers(app)
     app.add_middleware(RequestIdMiddleware)
+    if settings.cors_origins:
+        # Added last, so it is the outermost middleware: error responses (401, 429) get
+        # CORS headers too, otherwise the browser hides their body from the frontend.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST"],  # what the API uses; OPTIONS is implied
+            allow_headers=["Content-Type", "X-API-Key", "X-Request-ID"],
+            # Browsers hide non-standard response headers unless they are listed here.
+            expose_headers=["Location", "Retry-After", "X-Request-ID", "X-Trace-ID"],
+            allow_credentials=False,  # the key travels in a header, never in a cookie
+            max_age=600,  # browsers may cache a preflight for 10 minutes
+        )
     app.include_router(health.router)
     app.include_router(analyze.router)
     app.include_router(batch.router)
