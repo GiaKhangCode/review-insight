@@ -14,7 +14,7 @@ from langfuse import Langfuse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from review_insight import __version__
-from review_insight.api import analyze, batch, health
+from review_insight.api import analyze, batch, health, insights
 from review_insight.api.errors import ErrorEnvelope, install_error_handlers
 from review_insight.api.middleware import RequestIdMiddleware
 from review_insight.config import Settings, get_settings
@@ -132,4 +132,5 @@ def create_app(
     app.include_router(health.router)
     app.include_router(analyze.router)
     app.include_router(batch.router)
+    app.include_router(insights.router)
     return app
