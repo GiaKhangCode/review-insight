@@ -4,7 +4,8 @@ Usage:
     uv run python -m evals.run --config evals/configs/baseline.yaml --split test_500
     uv run python -m evals.run --config evals/configs/zeroshot_31.yaml --split dev_100
 
-`--split` is a full split (dev, test) or a committed sample (dev_100, test_500, smoke_50).
+`--split` is a full split (dev, test), a committed sample (dev_100, test_500, smoke_50), or
+`gold`: the hand-labelled urgency/routing set (evals/data/urgency_routing_gold.jsonl).
 Results go to evals/results/<date>_<config>_<split>[_n<limit>].json, with the config,
 git sha and seed, so every number can be traced back to what produced it.
 
@@ -25,7 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Protocol, Self, runtime_checkable
 
 import yaml
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -33,6 +34,8 @@ from langfuse import Langfuse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from evals.baseline_tfidf import TfidfBaseline, tune_c
+from evals.gold import GOLD_PATH, load_gold
+from evals.gold_eval import GoldItem, GoldPrediction, gold_items, score_gold
 from evals.langfuse_runs import DatasetsClient, log_dataset_run, pairs_json
 from evals.metrics import (
     PRF,
@@ -53,6 +56,7 @@ from evals.model_cache import (
 )
 from review_insight.config import Settings
 from review_insight.data.visfd import GoldReview, Split, load_split
+from review_insight.domain.enums import Route, Urgency
 from review_insight.llm.analyzer import ModelCall, ReviewAnalyzer, build_gemini_call
 from review_insight.llm.fewshot import (
     EMBEDDING_TASK_TYPE,
@@ -72,6 +76,9 @@ logger = logging.getLogger(__name__)
 RAW_DIR = Path("data/raw/UIT-ViSFD")
 SAMPLES_PATH = Path("evals/data/samples.json")
 RESULTS_DIR = Path("evals/results")
+
+# `--split gold`: the hand-labelled urgency/routing set (T18), scored with evals/gold_eval.py.
+GOLD_SPLIT = "gold"
 
 # Splits that may be scored. `train` is deliberately absent (SPEC §4.1).
 _SCORABLE: dict[str, Split] = {"dev": "dev", "test": "test"}
@@ -294,6 +301,17 @@ class _Prediction:
     evidence_total: int = 0
     evidence_ungrounded: int = 0
     examples: tuple[int, ...] = ()  # train indices shown to the model, in prompt order
+    urgency: Urgency | None = None  # None: rejected output (or the tfidf baseline)
+    route_to: Route | None = None
+    embedding_ms: float | None = None  # dynamic few-shot: the query embedding's latency
+
+
+@runtime_checkable
+class TimedEmbedder(Protocol):
+    """A query embedder that also reports the original request's latency (None: unknown).
+    `DiskCachedEmbedder` is one: on a cache hit it replays the latency of the paid call."""
+
+    async def timed(self, text: str) -> tuple[list[float], float | None]: ...
 
 
 def _predict_tfidf(model: TfidfBaseline, gold: Sequence[GoldReview]) -> list[_Prediction]:
@@ -305,20 +323,29 @@ def _predict_tfidf(model: TfidfBaseline, gold: Sequence[GoldReview]) -> list[_Pr
     return predictions
 
 
-async def _predict_llm(analyzer: ReviewAnalyzer, gold: Sequence[GoldReview]) -> list[_Prediction]:
+async def _predict_llm(
+    analyzer: ReviewAnalyzer, texts: Sequence[str], *, timed: TimedEmbedder | None = None
+) -> list[_Prediction]:
+    """One analysis per text. With `timed` (dynamic few-shot), the latency is the model time
+    plus the query embedding's: a client waits for the example selection too."""
     predictions = []
-    # Sequential on purpose: the free tier's RPM is the bottleneck, not our concurrency.
-    for i, review in enumerate(gold, start=1):
-        analysis = await analyzer.analyze(review.text)
+    # Sequential on purpose: latency is measured per request, without contention.
+    for i, text in enumerate(texts, start=1):
+        analysis = await analyzer.analyze(text)
+        result = analysis.result
         pairs = (
-            frozenset((item.aspect, item.sentiment) for item in analysis.result.aspects)
-            if analysis.result is not None
+            frozenset((item.aspect, item.sentiment) for item in result.aspects)
+            if result is not None
             else frozenset()
         )
+        embedding_ms = None
+        if timed is not None:
+            # A cache hit by now: select() embedded this exact text during analyze().
+            _, embedding_ms = await timed.timed(text)
         predictions.append(
             _Prediction(
                 pairs=pairs,
-                latency_ms=analysis.latency_ms,
+                latency_ms=analysis.latency_ms + (embedding_ms or 0.0),
                 cost_usd=analysis.cost_usd,
                 failure=analysis.failure,
                 first_failure=analysis.first_failure,
@@ -327,12 +354,15 @@ async def _predict_llm(analyzer: ReviewAnalyzer, gold: Sequence[GoldReview]) -> 
                 evidence_total=analysis.evidence_total,
                 evidence_ungrounded=analysis.evidence_ungrounded,
                 examples=analysis.examples,
+                urgency=None if result is None else result.urgency,
+                route_to=None if result is None else result.route_to,
+                embedding_ms=embedding_ms,
             )
         )
-        if i % 10 == 0 or i == len(gold):
+        if i % 10 == 0 or i == len(texts):
             hits = sum(p.cached for p in predictions)
             failed = sum(p.failure is not None for p in predictions)
-            logger.info("%d/%d reviews (cache hits %d, rejected %d)", i, len(gold), hits, failed)
+            logger.info("%d/%d reviews (cache hits %d, rejected %d)", i, len(texts), hits, failed)
     return predictions
 
 
@@ -418,24 +448,40 @@ def _real_query_embedder(params: DynamicFewShotParams, *, cache_dir: Path) -> Qu
 
 
 def _fewshot_info(
-    params: GeminiParams, gold: Sequence[GoldReview], predictions: Sequence[_Prediction]
+    params: GeminiParams,
+    keys: Sequence[str],
+    predictions: Sequence[_Prediction],
+    *,
+    timed: bool,
 ) -> dict[str, Any] | None:
-    """What the results file records about the examples: train indices only, never text."""
+    """What the results file records about the examples: train indices only, never text.
+
+    `keys` name the scored reviews: their index, or their gold id on the gold set.
+    """
     fewshot = params.fewshot
     if fewshot is None:
         return None
     if isinstance(fewshot, StaticFewShotParams):
         return {"strategy": "static", "examples": list(fewshot.indices)}
-    return {
+    info: dict[str, Any] = {
         "strategy": "dynamic",
         "k": fewshot.k,
         "embedding_model": fewshot.embedding_model,
-        # Keyed by the scored review's index (JSON keys are strings).
         "examples": {
-            str(review.index): list(prediction.examples)
-            for review, prediction in zip(gold, predictions, strict=True)
+            key: list(prediction.examples)
+            for key, prediction in zip(keys, predictions, strict=True)
         },
     }
+    if timed:
+        known = [p.embedding_ms for p in predictions if p.embedding_ms is not None]
+        p50, p95 = latency_percentiles(known) if known else (None, None)
+        info["embedding_latency_ms"] = {
+            "p50": None if p50 is None else round(p50, 1),
+            "p95": None if p95 is None else round(p95, 1),
+            # Entries cached before latencies were kept: their reviews count model time only.
+            "missing": len(predictions) - len(known),
+        }
+    return info
 
 
 def _real_model_call(
@@ -513,8 +559,22 @@ def run(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     embedding_cache_dir: Path = DEFAULT_EMBEDDING_CACHE_DIR,
     langfuse: Langfuse | None = None,  # None: no tracing, no dataset run
+    gold_path: Path = GOLD_PATH,  # --split gold: the hand-labelled urgency/routing set
 ) -> Path:
-    gold = select_reviews(split, raw_dir=raw_dir, samples_path=samples_path, limit=limit)
+    gold: list[GoldReview] = []
+    items: list[GoldItem] = []
+    if split == GOLD_SPLIT:
+        # Urgency and routing have hand labels only here (T18); aspects are not scored.
+        if config.gemini is None:
+            raise ValueError(
+                "the gold set scores urgency and routing; the tfidf baseline predicts neither"
+            )
+        items = gold_items(load_gold(gold_path), load_split("test", raw_dir=raw_dir))
+        items = items if limit is None else items[:limit]
+        texts, keys = [item.text for item in items], [item.id for item in items]
+    else:
+        gold = select_reviews(split, raw_dir=raw_dir, samples_path=samples_path, limit=limit)
+        texts, keys = [r.text for r in gold], [str(r.index) for r in gold]
 
     # Leakage guard, checked before any training: scored reviews must be unseen in tuning.
     tuning = _tuning_set(config, raw_dir=raw_dir, samples_path=samples_path)
@@ -532,6 +592,16 @@ def run(
         call = model_call or _real_model_call(
             config.gemini, cache_dir=cache_dir, langfuse=langfuse, prices=prices
         )
+        fewshot_params = config.gemini.fewshot
+        if isinstance(fewshot_params, DynamicFewShotParams) and embedder is None:
+            # Built here, not in _build_fewshot: the runner also needs it to time queries.
+            embedder = _real_query_embedder(fewshot_params, cache_dir=embedding_cache_dir)
+        timed = (
+            embedder
+            if isinstance(fewshot_params, DynamicFewShotParams)
+            and isinstance(embedder, TimedEmbedder)
+            else None
+        )
         fewshot = _build_fewshot(
             config.gemini,
             raw_dir=raw_dir,
@@ -545,24 +615,35 @@ def run(
             repair=config.gemini.repair,
             fewshot=fewshot,
         )
-        predictions = asyncio.run(_predict_llm(analyzer, gold))
+        predictions = asyncio.run(_predict_llm(analyzer, texts, timed=timed))
         info = {
             "model": config.gemini.model,
             "prompt": prompt.ref,
             "prompt_fingerprint": prompt.fingerprint,
             "pricing_retrieved": prices.retrieved.isoformat(),
-            "fewshot": _fewshot_info(config.gemini, gold, predictions),
+            "fewshot": _fewshot_info(config.gemini, keys, predictions, timed=timed is not None),
         }
     else:
         model, info = _fit_tfidf(config, tuning, raw_dir=raw_dir)
         predictions = _predict_tfidf(model, gold)  # local CPU inference: no per-call cost
 
-    metrics = score(
-        gold,
-        [p.pairs for p in predictions],
-        latencies_ms=[p.latency_ms for p in predictions],
-        total_cost_usd=sum(p.cost_usd for p in predictions),  # failed calls are billed too
-    )
+    latencies = [p.latency_ms for p in predictions]
+    total_cost = sum(p.cost_usd for p in predictions)  # failed calls are billed too
+    metrics: dict[str, Any]
+    if split == GOLD_SPLIT:
+        p50, p95 = latency_percentiles(latencies)
+        metrics = {
+            "gold": score_gold(items, [GoldPrediction(p.urgency, p.route_to) for p in predictions]),
+            "latency_ms": {"p50": round(p50, 1), "p95": round(p95, 1)},
+            "cost_per_1k_usd": cost_per_1k(total_cost_usd=total_cost, n_reviews=len(items)),
+        }
+    else:
+        metrics = score(
+            gold,
+            [p.pairs for p in predictions],
+            latencies_ms=latencies,
+            total_cost_usd=total_cost,
+        )
     if config.gemini is not None:
         metrics["reliability"] = _reliability(predictions)
 
@@ -570,7 +651,7 @@ def run(
         "run": {
             "split": split,
             "limit": limit,
-            "n": len(gold),
+            "n": len(texts),
             "git_sha": git_sha,
             "date": today.isoformat(),
             "seed": config.seed,
@@ -586,8 +667,9 @@ def run(
     with path.open("w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
 
-    # Only complete runs: a --limit run is a quick check, not a result to compare.
-    if langfuse is not None and limit is None:
+    # Only complete runs: a --limit run is a quick check, not a result to compare. The gold
+    # set has no Langfuse dataset (its ViSFD rows are indices): its results file is the record.
+    if langfuse is not None and limit is None and split != GOLD_SPLIT:
         metadata = {"git_sha": git_sha, "config": config.name, "results_file": path.name}
         if config.gemini is not None:
             metadata |= {"prompt": str(info["prompt"]), "model": config.gemini.model}
@@ -629,7 +711,7 @@ def current_git_sha() -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--split", required=True, help="dev, test, or a sample name")
+    parser.add_argument("--split", required=True, help="dev, test, a sample name, or gold")
     parser.add_argument("--limit", type=int, default=None, help="score only the first N")
     args = parser.parse_args(argv)
 
