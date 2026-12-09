@@ -21,6 +21,7 @@ ENV_VARS = (
     "FEWSHOT_K",
     "FEWSHOT_STATIC_INDICES",
     "EMBEDDING_MODEL",
+    "BATCH_CONCURRENCY",
 )
 
 
@@ -298,3 +299,24 @@ def test_static_indices_must_be_distinct_non_negative_integers(
 def test_k_is_a_sane_number_of_examples(k: int) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, fewshot_k=k)
+
+
+# --- Batch jobs (T15) --------------------------------------------------------------------
+
+
+def test_batch_concurrency_defaults_to_the_spec_value() -> None:
+    assert Settings(_env_file=None).batch_concurrency == 5  # SPEC section 5
+
+
+def test_batch_concurrency_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BATCH_CONCURRENCY", "12")
+
+    assert Settings(_env_file=None).batch_concurrency == 12
+
+
+@pytest.mark.parametrize("value", [0, -1, 51])
+def test_batch_concurrency_is_bounded(value: int) -> None:
+    # At least one worker; at most 50, far below the paid tier's 4,000 RPM, so a typo
+    # (500) cannot start hundreds of simultaneous model calls.
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, batch_concurrency=value)

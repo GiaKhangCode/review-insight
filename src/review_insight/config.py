@@ -80,6 +80,11 @@ class Settings(BaseSettings):
     # NoDecode: parse the comma-separated string ourselves instead of expecting JSON.
     api_keys: Annotated[tuple[SecretStr, ...], NoDecode] = ()
 
+    # --- Batch jobs (T15) ---
+    # Reviews analysed at the same time across ALL running batch jobs (one shared semaphore).
+    # Capped at 50: each in-flight item holds a model call and a DB connection.
+    batch_concurrency: int = Field(default=5, ge=1, le=50)
+
     @field_validator("google_api_key", "langfuse_public_key", "langfuse_secret_key", mode="before")
     @classmethod
     def _blank_key_is_missing(cls, value: object) -> object:
