@@ -14,7 +14,7 @@ from langfuse import Langfuse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from review_insight import __version__
-from review_insight.api import analyze, health
+from review_insight.api import analyze, batch, health
 from review_insight.api.errors import ErrorEnvelope, install_error_handlers
 from review_insight.api.middleware import RequestIdMiddleware
 from review_insight.config import Settings, get_settings
@@ -24,6 +24,7 @@ from review_insight.db.session import build_engine, build_session_factory
 from review_insight.observability.langfuse import build_langfuse
 from review_insight.observability.logging_config import configure_logging
 from review_insight.services.analysis_service import AnalysisService
+from review_insight.services.batch_service import BatchService
 from review_insight.services.factory import build_analysis_service
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,28 @@ async def _real_analysis_service(
     return build_analysis_service(settings, langfuse=langfuse, pool=pool)
 
 
+async def _batch_service(
+    settings: Settings,
+    analysis: AnalysisService | None,
+    factory: async_sessionmaker[AsyncSession],
+) -> BatchService | None:
+    """Batch jobs on top of the analysis service (None without one: POST /v1/batch is 503).
+
+    Fails the jobs a previous process left unfinished. A database that does not answer is
+    logged, not fatal: like /readyz, the app still starts, and the next start retries.
+    """
+    if analysis is None:
+        return None
+    service = BatchService(
+        analysis=analysis, session_factory=factory, concurrency=settings.batch_concurrency
+    )
+    try:
+        await service.recover()
+    except Exception:
+        logger.exception("could not fail the interrupted batch jobs")
+    return service
+
+
 def create_app(
     settings: Settings | None = None, *, analysis_service: AnalysisService | None = None
 ) -> FastAPI:
@@ -80,10 +103,15 @@ def create_app(
         app.state.analysis_service = analysis_service or await _real_analysis_service(
             settings, langfuse, app.state.session_factory
         )
+        app.state.batch_service = await _batch_service(
+            settings, app.state.analysis_service, app.state.session_factory
+        )
         logger.info("app starting", extra={"version": __version__, "env": settings.app_env})
         try:
             yield
         finally:
+            if app.state.batch_service is not None:
+                await app.state.batch_service.shutdown()  # before the engine it writes with
             await engine.dispose()  # close pooled connections cleanly
             if langfuse is not None:
                 langfuse.shutdown()  # flush buffered traces before the process exits
@@ -103,4 +131,5 @@ def create_app(
     app.add_middleware(RequestIdMiddleware)
     app.include_router(health.router)
     app.include_router(analyze.router)
+    app.include_router(batch.router)
     return app
