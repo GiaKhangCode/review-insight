@@ -1,4 +1,6 @@
-"""Fakes shared by the analysis tests: an Analysis builder and a fake analyze function."""
+"""Fakes shared by the analysis tests: an Analysis builder and fake analyze functions."""
+
+import asyncio
 
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
@@ -52,3 +54,42 @@ class FakeAnalyze:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome, self.trace_id
+
+
+class ScriptedAnalyze:
+    """A fake model: the outcome depends on the text, so concurrent items stay predictable.
+
+    Records how many calls run at once. With `gate`, every call waits until it is set.
+    """
+
+    def __init__(
+        self,
+        failures: dict[str, Exception] | None = None,
+        *,
+        gate: asyncio.Event | None = None,
+    ) -> None:
+        self.failures = failures or {}
+        self.gate = gate
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.started = 0
+        self.calls: asyncio.Queue[str] = asyncio.Queue()  # each text, when its call starts
+
+    async def __call__(self, text: str) -> tuple[Analysis, str | None]:
+        self.started += 1
+        self.calls.put_nowait(text)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.gate is not None:
+                await self.gate.wait()
+            if text in self.failures:
+                raise self.failures[text]
+            return make_analysis(), "trace-1"
+        finally:
+            self.in_flight -= 1
+
+
+def distinct_texts(n: int) -> list[str]:
+    # Distinct texts, so every item is a cache miss and reaches the model.
+    return [f"{TEXT} (#{i})" for i in range(n)]
