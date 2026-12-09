@@ -151,10 +151,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - 💡 concurrency control under rate limits
   - Result (2026-12-09): table `batch_items` (migration `e2e6aca41d00`, RLS on, applied to local and Supabase) keeps each item's outcome, so `GET /v1/batch/{id}/results` pages them in request order. One semaphore for all jobs; item failures stored as `llm_unavailable` / `llm_invalid_output` / `internal_error`; `recover()` at startup, `shutdown()` cancels jobs before the engine closes. Tests: `test_batch_service.py`, `test_batch_api.py`. Real run (curl, Gemini 3.1, dynamic few-shot): 20 reviews in 7.5 s, 20/20 succeeded, $0.0085; the same batch again: 0.5 s, all from the cache.
 
-- [ ] **T16: `GET /v1/insights`** (S) · deps: T13
+- [x] **T16: `GET /v1/insights`** (S) · deps: T13
   - Acceptance: counts by urgency, top negative aspects and daily negative share per aspect, filtered by date and `product_id`, computed in SQL
   - Verify: integration test on seeded data with known expected aggregates
   - Files: `src/review_insight/api/insights.py`, `db/queries.py`, `tests/integration/test_insights.py`
+  - Result (2026-12-09): latest analysis per review (`DISTINCT ON`), Vietnamese days, `from`/`to` required and inclusive (max 366 days), `top` 1-10. The range is a sargable condition on the indexed `reviews.created_at`; no schema change. Tests: `test_insights_queries.py` (seeded data, known answers, day boundaries), `test_insights.py` (HTTP contract). Real run on the T15 data: one-year range in 34 ms locally. Three queries = three round trips (~1.5 s on Supabase from Vietnam): revisit with T23 if needed.
 
 - [ ] **T17: CORS, rate limiting and OpenAPI contract** (S) · deps: T13
   - Acceptance: `CORS_ORIGINS` allowlist · per-API-key rate limit → 429 envelope · `tests/contract/openapi.snapshot.json`, where any change requires a deliberate snapshot update
