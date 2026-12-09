@@ -164,8 +164,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Result (2026-12-09): own token bucket per API key (no new dependency), 60/min default, every /v1 call = 1 token, 429 + `Retry-After`; dependency at router level, after auth. `CORS_ORIGINS` validated as exact origins; CORS outermost so 401/429 carry its headers. OpenAPI snapshot (7 routes, 22 schemas) with `UPDATE_OPENAPI_SNAPSHOT=1` to update. Tests: `test_ratelimit.py` (fake clock), `test_cors_ratelimit.py`, `tests/contract/test_openapi.py`. Real run: preflight 200 / 400, at 3/min the 4th call is 429 with `Retry-After: 20`.
 
 ### ✅ Checkpoint C (tag `v0.2.0`)
-- [ ] `docker compose up` plus `alembic upgrade head` → analyze, batch and insights all work locally against real Gemini
-- [ ] Coverage ≥ 80%; review the API with you
+- [x] `docker compose up` plus `alembic upgrade head` → analyze, batch and insights all work locally against real Gemini
+  - 2026-12-09, on a new empty database in the compose Postgres: 4 migrations in 2.7 s, few-shot pool uploaded and verified (7,786 examples, 23 s), app started (pool loaded in 4.2 s, `/readyz` ready). The app ran with `uvicorn`; its image is T21.
+  - Real Gemini (3.1 flash-lite, dynamic few-shot, prompt v3): `/v1/analyze` answered in 1.4 s with `X-Trace-ID`, the same text again was `cached`; a 20-review batch completed 20/20 in 7.1 s with paged results; `/v1/insights` counted the 21 reviews. 21 model calls, $0.009, p50 1.07 s, p95 1.35 s.
+- [x] Coverage ≥ 80%; review the API with you
+  - Coverage 98.25% (740 tests). API reviewed and approved on 2026-12-09. Open points carried forward: batch jobs and rate-limit buckets are per process, an unhandled 500 has no CORS headers (SPEC §5); startup from Supabase (~105 s) and the three `/insights` round trips (~1.5 s) are for T23.
+  - Version bumped to 0.2.0 (`pyproject.toml`, OpenAPI snapshot).
 
 ## Phase 4: Evaluate for real
 
