@@ -180,12 +180,13 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Result (2026-12-09): `evals/gold.py` (`GoldLabel`: ViSFD rows refuse text), `scripts/export_for_labeling.py` (26 per star from `test_500`, shuffled, UTF-8 BOM, never overwrites), `scripts/import_labels.py` (all problems listed with their row, nothing written until fixed). 150 rows labelled by hand: 130 ViSFD + 20 adversarial; urgency 36/71/43 (low/medium/high), route 107 product / 4 customer_service / 3 sales_pricing / 36 none. On review, 21 rows labelled by star rating rather than content were relabelled `medium` (rule 2 clarified); decisions in `evals/LABELING.md`. Service and pricing routes are too rare for per-class scores.
   - 💡 annotation guidelines, label quality
 
-- [ ] **T19: Full experiment matrix** (M) · deps: T10, T18
+- [x] **T19: Full experiment matrix** (M) · deps: T10, T18
   - Acceptance: all 7 configs on `test_500` plus the gold sets · selection rule from SPEC §7.3 applied in code (not by eye) · winning config written to `evals/baseline.json` · final run of the winner on the full test split
   - Verify: re-running uses the response cache (0 new API calls) · results JSON committed
   - Files: `evals/{run,select}.py`, `evals/results/*.json`, `evals/baseline.json`
   - 💡 controlled experiments, pre-registered decision rules
   - Notes from Checkpoint B: (1) eval latency must include example selection (the query embedding), which it does not today; (2) re-run all 7 configs on the paid tier: the zero-shot and static latencies on `dev_100` were measured on the congested free tier, the dynamic ones on the paid tier, so they are not comparable.
+  - Result (2026-12-10): all 6 LLM configs on `test_500` and the gold set, on the paid tier, with the query embedding in the dynamic latency (the embedding cache replays the original latency). `evals/select.py` applied §7.3: winner **`fewshot_dynamic_35`** (pair F1 0.793, p95 2.34 s, $0.83/1k); `fewshot_dynamic_31` (0.776) was excluded by p95 3.19 s, which only the embedding pushes over 3 s. Full test split: pair F1 0.805, p95 2.18 s, 99.8% accepted. Gold set: the winner is the weakest on urgency (0.620) and routing (0.673) and under-rates severity; zero-shot 3.1 is the best there (0.787 / 0.807). Injection resistance 5/5 for every config. Re-run from the cache: 0 API calls. Spent ~$3.93 of the $5 budget. The urgency trade-off is for Checkpoint D.
 
 - [ ] **T20: Evaluation report** (S) · deps: T19 · 🧑 you write the error analysis
   - Acceptance: `evals/report.py` generates the tables in `evals/REPORT.md` (comparison, per-aspect, confusion matrices, cost/latency) · you write 10+ annotated error examples and the conclusion · comparison with the paper's Bi-LSTM numbers

@@ -116,6 +116,24 @@ is an extra request.
 - Local development and the deployed API **share the same quota**. Leave headroom on days
   when an eval run is planned.
 
+### What T19 actually cost (paid tier 1, 2026-12-09 and 10)
+
+| Run | Reviews | Time | Cost |
+|---|---|---|---|
+| 6 LLM configs on `test_500` | 6 × 500 | 10–18 min each, plus 2–6 min of Langfuse upload | $1.97 |
+| 6 LLM configs on the gold set | 6 × 150 | under 2 min each | $0.55 |
+| `fewshot_dynamic_35` on the full test split | 2,224 (500 from the cache) | ~1 h, resumed once after a network drop | ~$1.41 |
+| **Total** | | | **~$3.93** (budget: $5) |
+
+- Throttled at 1 s per model call (60 RPM) and 0.7 s per query embedding: far below the
+  paid limits, so latency is measured without contention.
+- Dynamic configs are slower to run (~18 min per 500) because each review waits for its
+  query embedding first.
+- Re-running the full test split replays everything from `evals/.cache/`: 0 API calls,
+  2,224 cache hits, identical metrics, 45 s.
+- Twice a DNS failure stopped a run (`getaddrinfo failed`). Cached responses survived both
+  (entries are written atomically), and rerunning the same command resumed for free.
+
 ## 5. Data use on the free tier
 
 On the free tier, Google may use prompts and responses to improve its products. That is
