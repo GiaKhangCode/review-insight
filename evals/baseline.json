@@ -3,7 +3,7 @@
   "split": "test_500",
   "config": "fewshot_dynamic_35",
   "config_file": "evals/configs/fewshot_dynamic_35.yaml",
-  "results_file": "evals/results/2026-12-09_fewshot_dynamic_35_test_500.json",
+  "results_file": "evals/results/2026-12-10_fewshot_dynamic_35_test_500.json",
   "metrics": {
     "pair_f1": 0.7934,
     "p95_ms": 2336.0,
