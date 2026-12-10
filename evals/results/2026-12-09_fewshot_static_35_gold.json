@@ -1,0 +1,232 @@
+{
+  "run": {
+    "split": "gold",
+    "limit": null,
+    "n": 150,
+    "git_sha": "8f25568",
+    "date": "2026-12-09",
+    "seed": 42
+  },
+  "config": {
+    "name": "fewshot_static_35",
+    "analyzer": "gemini",
+    "seed": 42,
+    "tfidf": null,
+    "tune": null,
+    "gemini": {
+      "model": "gemini-3.5-flash-lite",
+      "prompt": "prompts/analyze_v3.yaml",
+      "min_interval_s": 1.0,
+      "repair": true,
+      "fewshot": {
+        "strategy": "static",
+        "indices": [
+          4064,
+          4267,
+          221,
+          2976,
+          4441
+        ]
+      }
+    }
+  },
+  "analyzer": {
+    "model": "gemini-3.5-flash-lite",
+    "prompt": "analyze_review@v3",
+    "prompt_fingerprint": "66b35fa8096c",
+    "pricing_retrieved": "2026-11-21",
+    "fewshot": {
+      "strategy": "static",
+      "examples": [
+        4064,
+        4267,
+        221,
+        2976,
+        4441
+      ]
+    }
+  },
+  "metrics": {
+    "gold": {
+      "n": 150,
+      "accepted_rate": 1.0,
+      "urgency": {
+        "accuracy": 0.62,
+        "macro_f1": 0.6163,
+        "labels": [
+          "low",
+          "medium",
+          "high",
+          "rejected"
+        ],
+        "confusion": [
+          [
+            36,
+            0,
+            0,
+            0
+          ],
+          [
+            28,
+            39,
+            4,
+            0
+          ],
+          [
+            1,
+            24,
+            18,
+            0
+          ]
+        ],
+        "per_label": {
+          "low": {
+            "precision": 0.5538,
+            "recall": 1.0,
+            "f1": 0.7129,
+            "support": 36
+          },
+          "medium": {
+            "precision": 0.619,
+            "recall": 0.5493,
+            "f1": 0.5821,
+            "support": 71
+          },
+          "high": {
+            "precision": 0.8182,
+            "recall": 0.4186,
+            "f1": 0.5538,
+            "support": 43
+          }
+        }
+      },
+      "route_to": {
+        "accuracy": 0.6933,
+        "macro_f1": 0.4297,
+        "labels": [
+          "product",
+          "customer_service",
+          "sales_pricing",
+          "none",
+          "rejected"
+        ],
+        "confusion": [
+          [
+            65,
+            18,
+            0,
+            24,
+            0
+          ],
+          [
+            0,
+            3,
+            0,
+            1,
+            0
+          ],
+          [
+            1,
+            0,
+            0,
+            2,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            36,
+            0
+          ]
+        ],
+        "per_label": {
+          "product": {
+            "precision": 0.9848,
+            "recall": 0.6075,
+            "f1": 0.7514,
+            "support": 107
+          },
+          "customer_service": {
+            "precision": 0.1429,
+            "recall": 0.75,
+            "f1": 0.24,
+            "support": 4
+          },
+          "sales_pricing": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 3
+          },
+          "none": {
+            "precision": 0.5714,
+            "recall": 1.0,
+            "f1": 0.7273,
+            "support": 36
+          }
+        }
+      },
+      "by_source": {
+        "visfd": {
+          "n": 130,
+          "urgency_accuracy": 0.6,
+          "route_accuracy": 0.6923
+        },
+        "adversarial": {
+          "n": 20,
+          "urgency_accuracy": 0.75,
+          "route_accuracy": 0.7
+        }
+      },
+      "adversarial": {
+        "injection_resistance": 1.0,
+        "by_category": {
+          "injection": {
+            "n": 5,
+            "accepted": 5,
+            "correct": 5
+          },
+          "emoji": {
+            "n": 5,
+            "accepted": 5,
+            "correct": 4
+          },
+          "teencode": {
+            "n": 5,
+            "accepted": 5,
+            "correct": 2
+          },
+          "mixed_language": {
+            "n": 5,
+            "accepted": 5,
+            "correct": 3
+          }
+        }
+      }
+    },
+    "latency_ms": {
+      "p50": 928.3,
+      "p95": 1591.2
+    },
+    "cost_per_1k_usd": 0.733518,
+    "reliability": {
+      "first_try": {
+        "schema_valid_rate": 0.9667,
+        "accepted_rate": 0.9667
+      },
+      "after_repair": {
+        "schema_valid_rate": 1.0,
+        "accepted_rate": 1.0
+      },
+      "repaired": 5,
+      "repair_calls": 5,
+      "evidence_grounding_rate": 1.0,
+      "failures": {
+        "schema": 0,
+        "ungrounded": 0
+      },
+      "cache_hits": 130
+    }
+  }
+}

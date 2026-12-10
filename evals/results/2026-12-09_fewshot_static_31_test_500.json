@@ -1,0 +1,187 @@
+{
+  "run": {
+    "split": "test_500",
+    "limit": null,
+    "n": 500,
+    "git_sha": "8f25568",
+    "date": "2026-12-09",
+    "seed": 42
+  },
+  "config": {
+    "name": "fewshot_static_31",
+    "analyzer": "gemini",
+    "seed": 42,
+    "tfidf": null,
+    "tune": null,
+    "gemini": {
+      "model": "gemini-3.1-flash-lite",
+      "prompt": "prompts/analyze_v3.yaml",
+      "min_interval_s": 1.0,
+      "repair": true,
+      "fewshot": {
+        "strategy": "static",
+        "indices": [
+          4064,
+          4267,
+          221,
+          2976,
+          4441
+        ]
+      }
+    }
+  },
+  "analyzer": {
+    "model": "gemini-3.1-flash-lite",
+    "prompt": "analyze_review@v3",
+    "prompt_fingerprint": "66b35fa8096c",
+    "pricing_retrieved": "2026-11-21",
+    "fewshot": {
+      "strategy": "static",
+      "examples": [
+        4064,
+        4267,
+        221,
+        2976,
+        4441
+      ]
+    }
+  },
+  "metrics": {
+    "pair": {
+      "precision": 0.7519,
+      "recall": 0.7711,
+      "f1": 0.7614,
+      "support": 1529,
+      "tp": 1179,
+      "fp": 389,
+      "fn": 350
+    },
+    "aspect_detection": {
+      "micro": {
+        "precision": 0.854,
+        "recall": 0.8757,
+        "f1": 0.8647,
+        "support": 1529,
+        "tp": 1339,
+        "fp": 229,
+        "fn": 190
+      },
+      "macro_f1": 0.7845,
+      "per_aspect": {
+        "SCREEN": {
+          "precision": 0.5529,
+          "recall": 0.8545,
+          "f1": 0.6714,
+          "support": 55,
+          "tp": 47,
+          "fp": 38,
+          "fn": 8
+        },
+        "CAMERA": {
+          "precision": 0.9424,
+          "recall": 0.9357,
+          "f1": 0.9391,
+          "support": 140,
+          "tp": 131,
+          "fp": 8,
+          "fn": 9
+        },
+        "FEATURES": {
+          "precision": 0.7688,
+          "recall": 0.8667,
+          "f1": 0.8148,
+          "support": 165,
+          "tp": 143,
+          "fp": 43,
+          "fn": 22
+        },
+        "BATTERY": {
+          "precision": 0.9555,
+          "recall": 0.9752,
+          "f1": 0.9652,
+          "support": 242,
+          "tp": 236,
+          "fp": 11,
+          "fn": 6
+        },
+        "PERFORMANCE": {
+          "precision": 0.8849,
+          "recall": 0.8814,
+          "f1": 0.8832,
+          "support": 253,
+          "tp": 223,
+          "fp": 29,
+          "fn": 30
+        },
+        "STORAGE": {
+          "precision": 0.1429,
+          "recall": 0.5,
+          "f1": 0.2222,
+          "support": 2,
+          "tp": 1,
+          "fp": 6,
+          "fn": 1
+        },
+        "DESIGN": {
+          "precision": 0.8451,
+          "recall": 0.8,
+          "f1": 0.8219,
+          "support": 75,
+          "tp": 60,
+          "fp": 11,
+          "fn": 15
+        },
+        "PRICE": {
+          "precision": 0.869,
+          "recall": 0.9545,
+          "f1": 0.9097,
+          "support": 132,
+          "tp": 126,
+          "fp": 19,
+          "fn": 6
+        },
+        "GENERAL": {
+          "precision": 0.8706,
+          "recall": 0.8328,
+          "f1": 0.8513,
+          "support": 323,
+          "tp": 269,
+          "fp": 40,
+          "fn": 54
+        },
+        "SER&ACC": {
+          "precision": 0.811,
+          "recall": 0.7254,
+          "f1": 0.7658,
+          "support": 142,
+          "tp": 103,
+          "fp": 24,
+          "fn": 39
+        }
+      }
+    },
+    "latency_ms": {
+      "p50": 1386.1,
+      "p95": 2648.1
+    },
+    "cost_per_1k_usd": 0.5776175000000001,
+    "reliability": {
+      "first_try": {
+        "schema_valid_rate": 0.96,
+        "accepted_rate": 0.95
+      },
+      "after_repair": {
+        "schema_valid_rate": 1.0,
+        "accepted_rate": 0.988
+      },
+      "repaired": 19,
+      "repair_calls": 25,
+      "evidence_grounding_rate": 0.9962,
+      "failures": {
+        "schema": 0,
+        "ungrounded": 6
+      },
+      "cache_hits": 0
+    }
+  }
+}
