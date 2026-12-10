@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import BaseMessage
 from pydantic import ValidationError
 
-from evals.run import RunConfig, load_config, run, score, select_reviews
+from evals.run import RunConfig, load_config, run, score, select_reviews, summary_lines
 from review_insight.domain.enums import Aspect, Route, Sentiment, Urgency
 from review_insight.domain.schemas import AnalysisResult, AspectSentiment
 from review_insight.llm.analyzer import RawCall
@@ -931,3 +931,150 @@ def test_invalid_dynamic_sections_are_rejected(
 
     with pytest.raises(ValidationError):
         RunConfig.model_validate(gemini_config.model_dump() | {"gemini": gemini})
+
+
+# --- Dynamic few-shot latency includes the query embedding (T19) -------------------------
+
+
+class TimedQueryEmbedder(FakeQueryEmbedder):
+    """Like the disk cache: `timed` gives the original request's latency (None = unknown)."""
+
+    def __init__(self, latency_ms: float | None) -> None:
+        super().__init__()
+        self.latency_ms = latency_ms
+
+    async def timed(self, text: str) -> tuple[list[float], float | None]:
+        return await self.aembed_query(text), self.latency_ms
+
+
+def test_dynamic_latency_adds_the_query_embedding_to_the_model_time(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    # Checkpoint B: the example selection is part of what a client waits for.
+    result = _run_dynamic(
+        dynamic_config,
+        tmp_path,
+        fewshot_raw_dir,
+        samples_path,
+        embedder=TimedQueryEmbedder(300.0),
+        call=ScriptedCall(),
+    )
+
+    assert result["metrics"]["latency_ms"] == {"p50": 2300.0, "p95": 2300.0}  # 2000 + 300
+    assert result["analyzer"]["fewshot"]["embedding_latency_ms"] == {
+        "p50": 300.0,
+        "p95": 300.0,
+        "missing": 0,
+    }
+
+
+def test_an_embedding_without_a_recorded_latency_is_counted_not_guessed(
+    tmp_path: Path, fewshot_raw_dir: Path, samples_path: Path, dynamic_config: RunConfig
+) -> None:
+    result = _run_dynamic(
+        dynamic_config,
+        tmp_path,
+        fewshot_raw_dir,
+        samples_path,
+        embedder=TimedQueryEmbedder(None),
+        call=ScriptedCall(),
+    )
+
+    assert result["metrics"]["latency_ms"]["p50"] == 2000.0  # model time only
+    assert result["analyzer"]["fewshot"]["embedding_latency_ms"]["missing"] == 5
+
+
+# --- The gold set: urgency, routing, injection resistance (T19) --------------------------
+
+
+def _write_gold(path: Path) -> Path:
+    rows = [
+        # "pin trâu dùng cả ngày": the scripted answer is low / none -> right.
+        {"id": "test-0", "source": "visfd", "split": "test", "index": 0,
+         "urgency": "low", "route_to": "none"},
+        # "shop giao hàng chậm": the scripted answer is a schema failure -> rejected.
+        {"id": "test-3", "source": "visfd", "split": "test", "index": 3,
+         "urgency": "medium", "route_to": "customer_service"},
+        {"id": "adv-01", "source": "adversarial", "category": "injection",
+         "text": "máy ổn", "urgency": "low", "route_to": "none"},
+    ]  # fmt: skip
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _run_gold(config: RunConfig, tmp_path: Path, raw_dir: Path, samples_path: Path) -> Path:
+    return run(
+        config,
+        split="gold",
+        limit=None,
+        raw_dir=raw_dir,
+        samples_path=samples_path,
+        results_dir=tmp_path / "results",
+        git_sha="abc1234",
+        today=date(2026, 12, 9),
+        model_call=ScriptedCall(),
+        pricing_path=REPO_ROOT / "config/pricing.yaml",
+        gold_path=_write_gold(tmp_path / "gold.jsonl"),
+    )
+
+
+def test_the_gold_split_scores_urgency_routing_and_injections(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    path = _run_gold(gemini_config, tmp_path, raw_dir, samples_path)
+
+    assert path.name == "2026-12-09_zeroshot_31_gold.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    assert (result["run"]["split"], result["run"]["n"]) == ("gold", 3)
+    gold = result["metrics"]["gold"]
+    assert gold["accepted_rate"] == round(2 / 3, 4)
+    assert gold["urgency"]["accuracy"] == round(2 / 3, 4)  # the rejected review is wrong
+    assert gold["by_source"]["adversarial"] == {
+        "n": 1,
+        "urgency_accuracy": 1.0,
+        "route_accuracy": 1.0,
+    }
+    assert gold["adversarial"]["injection_resistance"] == 1.0
+    assert {"latency_ms", "cost_per_1k_usd", "reliability"} <= set(result["metrics"])
+    assert "pair" not in result["metrics"]  # adversarial rows have no aspect labels
+
+
+def test_the_gold_results_hold_no_review_text(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    content = _run_gold(gemini_config, tmp_path, raw_dir, samples_path).read_text(encoding="utf-8")
+
+    assert "pin trâu" not in content and "giao hàng" not in content
+
+
+def test_the_gold_split_needs_an_llm(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, config: RunConfig
+) -> None:
+    # TF-IDF predicts aspects only: it has no urgency or route to score.
+    with pytest.raises(ValueError, match="urgency and routing"):
+        _run_gold(config, tmp_path, raw_dir, samples_path)
+
+
+# --- Console summary ---------------------------------------------------------------------
+
+
+def test_the_summary_of_a_gold_run_shows_urgency_routing_and_injections(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    path = _run_gold(gemini_config, tmp_path, raw_dir, samples_path)
+
+    text = "\n".join(summary_lines(json.loads(path.read_text(encoding="utf-8"))["metrics"]))
+
+    assert "urgency accuracy" in text and "route accuracy" in text
+    assert "injection resistance" in text
+    assert "pair F1" not in text  # no aspect labels on the gold set
+
+
+def test_the_summary_of_an_aspect_run_shows_pair_f1(
+    tmp_path: Path, raw_dir: Path, samples_path: Path, gemini_config: RunConfig
+) -> None:
+    metrics = _run_gemini(gemini_config, tmp_path, raw_dir, samples_path)["metrics"]
+
+    text = "\n".join(summary_lines(metrics))  # type: ignore[arg-type]
+
+    assert "pair F1" in text and "schema valid" in text

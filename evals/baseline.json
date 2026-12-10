@@ -1,0 +1,62 @@
+{
+  "selected_by": "SPEC §7.3 (evals/select.py)",
+  "split": "test_500",
+  "config": "fewshot_dynamic_35",
+  "config_file": "evals/configs/fewshot_dynamic_35.yaml",
+  "results_file": "evals/results/2026-12-09_fewshot_dynamic_35_test_500.json",
+  "metrics": {
+    "pair_f1": 0.7934,
+    "p95_ms": 2336.0,
+    "cost_per_1k_usd": 0.8299851999999994
+  },
+  "rule": {
+    "text": "highest pair F1 among configs with p95 <= 3 s and cost <= 2x the cheapest LLM config; ties go to the cheaper config",
+    "max_p95_ms": 3000,
+    "max_cost_ratio": 2,
+    "cheapest_cost_per_1k_usd": 0.46949950000000007
+  },
+  "candidates": {
+    "zeroshot_31": {
+      "pair_f1": 0.7486,
+      "p95_ms": 2041.0,
+      "cost_per_1k_usd": 0.46949950000000007,
+      "eligible": true,
+      "reason": null
+    },
+    "zeroshot_35": {
+      "pair_f1": 0.7528,
+      "p95_ms": 1730.4,
+      "cost_per_1k_usd": 0.6599229999999999,
+      "eligible": true,
+      "reason": null
+    },
+    "fewshot_static_31": {
+      "pair_f1": 0.7614,
+      "p95_ms": 2648.1,
+      "cost_per_1k_usd": 0.5776175000000001,
+      "eligible": true,
+      "reason": null
+    },
+    "fewshot_static_35": {
+      "pair_f1": 0.7513,
+      "p95_ms": 1863.1,
+      "cost_per_1k_usd": 0.7950502000000006,
+      "eligible": true,
+      "reason": null
+    },
+    "fewshot_dynamic_31": {
+      "pair_f1": 0.7757,
+      "p95_ms": 3192.7,
+      "cost_per_1k_usd": 0.6097590000000008,
+      "eligible": false,
+      "reason": "p95 3192.7 ms > 3000 ms"
+    },
+    "fewshot_dynamic_35": {
+      "pair_f1": 0.7934,
+      "p95_ms": 2336.0,
+      "cost_per_1k_usd": 0.8299851999999994,
+      "eligible": true,
+      "reason": null
+    }
+  }
+}

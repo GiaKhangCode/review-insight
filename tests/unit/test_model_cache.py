@@ -306,6 +306,69 @@ async def test_a_corrupted_embedding_entry_fails_loudly(tmp_path: Path) -> None:
         await cached("x")
 
 
+class SlowEmbedder(CountingEmbedder):
+    """Takes `seconds` on the fake clock, like a real request would."""
+
+    def __init__(self, clock: FakeClock, seconds: float) -> None:
+        super().__init__()
+        self.clock = clock
+        self.seconds = seconds
+
+    async def aembed_query(self, text: str) -> list[float]:
+        self.clock.now += self.seconds
+        return await super().aembed_query(text)
+
+
+async def test_the_embedding_latency_is_measured_and_stored(tmp_path: Path) -> None:
+    # T19: dynamic few-shot latency includes the query embedding, so the cache keeps the
+    # original request's latency, like DiskCachedCall keeps the model call's.
+    clock = FakeClock()
+    cached = DiskCachedEmbedder(
+        SlowEmbedder(clock, 0.25), cache_dir=tmp_path, model="e", clock=clock
+    )
+
+    vector, latency_ms = await cached.timed("pin trâu")
+
+    assert vector == [0.6, 0.8]
+    assert latency_ms == pytest.approx(250.0)
+
+
+async def test_a_replayed_embedding_reports_the_original_latency(tmp_path: Path) -> None:
+    clock = FakeClock()
+    inner = SlowEmbedder(clock, 0.25)
+    await DiskCachedEmbedder(inner, cache_dir=tmp_path, model="e", clock=clock)("pin trâu")
+
+    # A later run: reading the disk takes no time on this clock, the original 250 ms is kept.
+    replay = DiskCachedEmbedder(inner, cache_dir=tmp_path, model="e", clock=clock)
+    vector, latency_ms = await replay.timed("pin trâu")
+
+    assert inner.texts == ["pin trâu"]  # no second request
+    assert (vector, latency_ms) == ([0.6, 0.8], pytest.approx(250.0))
+
+
+async def test_an_entry_written_before_latencies_were_kept_has_none(tmp_path: Path) -> None:
+    cached = DiskCachedEmbedder(CountingEmbedder(), cache_dir=tmp_path, model="e")
+    await cached("x")
+    [entry] = _files(tmp_path, "*.json")
+    entry.write_text('{"format": 1, "model": "e", "vector": [0.6, 0.8]}', encoding="utf-8")
+
+    assert await cached.timed("x") == ([0.6, 0.8], None)  # unknown, not zero
+
+
+@pytest.mark.parametrize("latency", ['"fast"', "-1", "null"])
+async def test_a_corrupted_latency_fails_loudly(tmp_path: Path, latency: str) -> None:
+    cached = DiskCachedEmbedder(CountingEmbedder(), cache_dir=tmp_path, model="e")
+    await cached("x")
+    [entry] = _files(tmp_path, "*.json")
+    entry.write_text(
+        f'{{"format": 1, "model": "e", "vector": [0.6, 0.8], "latency_ms": {latency}}}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=entry.name):
+        await cached.timed("x")
+
+
 async def test_query_embeddings_are_spaced_start_to_start() -> None:
     clock = FakeClock()
     throttled = ThrottledEmbedder(

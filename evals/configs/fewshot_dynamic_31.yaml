@@ -11,7 +11,7 @@ seed: 42 # unused by the LLM (no sampling control on newer models); kept for the
 gemini:
   model: gemini-3.1-flash-lite
   prompt: prompts/analyze_v3.yaml
-  min_interval_s: 5.0 # 12 RPM, under the 15 RPM free-tier limit (docs/GEMINI.md)
+  min_interval_s: 1.0 # 60 RPM: paid tier 1 allows 4,000 (docs/GEMINI.md); was 5.0 on the free tier
   repair: true # one repair retry for rejected answers; first-try quality is reported too
   fewshot:
     strategy: dynamic
