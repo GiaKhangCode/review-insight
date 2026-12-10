@@ -164,7 +164,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     selection = select(load_candidates(args.results_dir))
     print(_table(selection))
     payload = baseline_payload(selection)
-    args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+    # ensure_ascii=False: "§", not "§"; the file is read in pull requests.
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    args.out.write_text(text, encoding="utf-8", newline="\n")
     print(f"\nwrote {args.out}: {selection.winner.name}")
     return 0
 

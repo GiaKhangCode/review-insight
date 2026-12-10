@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from evals.select import MATRIX, Candidate, baseline_payload, load_candidates, select
+from evals.select import MATRIX, Candidate, baseline_payload, load_candidates, main, select
 
 
 def _candidate(name: str, f1: float, p95: float, cost: float) -> Candidate:
@@ -183,3 +183,16 @@ def test_the_baseline_records_the_winner_the_rule_and_every_candidate() -> None:
         "reason": "p95 3500 ms > 3000 ms",
     }
     assert payload["candidates"]["zeroshot_31"]["eligible"] is True
+
+
+def test_main_writes_a_readable_baseline_file(tmp_path: Path) -> None:
+    for name in MATRIX:
+        _write_result(tmp_path, name)
+    out = tmp_path / "baseline.json"
+
+    assert main(["--results-dir", str(tmp_path), "--out", str(out)]) == 0
+
+    content = out.read_text(encoding="utf-8")
+    assert "SPEC §7.3" in content  # not "\u00a7": the file is read in pull requests
+    assert content.endswith("}\n")
+    assert json.loads(content)["config"] in MATRIX
