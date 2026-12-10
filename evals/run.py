@@ -44,6 +44,7 @@ from evals.metrics import (
     cost_per_1k,
     latency_percentiles,
     pair_scores,
+    pair_scores_by_aspect,
 )
 from evals.model_cache import (
     DEFAULT_CACHE_DIR,
@@ -230,10 +231,16 @@ def score(
     """All SPEC §7.2 metrics that need only ViSFD labels, as a JSON-ready dict."""
     labels = [review.labels for review in gold]
     pairs = pair_scores(labels, pred)
+    by_aspect = pair_scores_by_aspect(labels, pred)
     detection = aspect_detection_scores(labels, pred)
     p50, p95 = latency_percentiles(latencies_ms)
     return {
         "pair": _prf_json(pairs),
+        # Sentiment per aspect, macro-averaged: the closest to the paper's score (T20).
+        "pair_by_aspect": {
+            "macro_f1": round(by_aspect.macro_f1, 4),
+            "per_aspect": {a.value: _prf_json(prf) for a, prf in by_aspect.per_aspect.items()},
+        },
         "aspect_detection": {
             "micro": _prf_json(detection.micro),
             "macro_f1": round(detection.macro_f1, 4),
