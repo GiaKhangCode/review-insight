@@ -63,6 +63,12 @@ class AspectDetectionScores:
 
 
 @dataclass(frozen=True, slots=True)
+class PairScoresByAspect:
+    per_aspect: dict[Aspect, PRF]  # the (aspect, sentiment) pairs of each aspect, all ten
+    macro_f1: float  # over the aspects present in gold or predictions
+
+
+@dataclass(frozen=True, slots=True)
 class ClassificationScores(Generic[L]):
     labels: tuple[L, ...]
     accuracy: float
@@ -98,6 +104,22 @@ def pair_scores(gold: Sequence[Collection[Pair]], pred: Sequence[Collection[Pair
     _check_aligned(gold, pred)
     counts = _per_label_counts([set(row) for row in gold], [set(row) for row in pred])
     return sum(counts.values(), _ZERO)
+
+
+def pair_scores_by_aspect(
+    gold: Sequence[Collection[Pair]], pred: Sequence[Collection[Pair]]
+) -> PairScoresByAspect:
+    """Pair P/R/F1 per aspect, then macro-averaged: a sentiment score per aspect, close to
+    the paper's macro "sentiment detection" (SA2SL, Table 5). The counts of the ten aspects
+    add up to `pair_scores`: a wrong sentiment is still one FP and one FN of that aspect.
+    """
+    _check_aligned(gold, pred)
+    per_pair = _per_label_counts([set(row) for row in gold], [set(row) for row in pred])
+    per_aspect = {aspect: _ZERO for aspect in Aspect}
+    for (aspect, _), counts in per_pair.items():
+        per_aspect[aspect] = per_aspect[aspect] + counts
+    present = [prf for prf in per_aspect.values() if prf.tp + prf.fp + prf.fn > 0]
+    return PairScoresByAspect(per_aspect=per_aspect, macro_f1=_macro_f1(present))
 
 
 def _per_label_counts(gold: Sequence[set[H]], pred: Sequence[set[H]]) -> dict[H, PRF]:
