@@ -196,7 +196,8 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Result (2026-12-17): `evals/report.py` regenerates the tables of `evals/REPORT.md` between GENERATED markers (byte-identical on re-run; hand-written sections kept). New metric `pair_by_aspect` (sentiment per aspect, macro), all T19 results re-scored from the cache (0 API calls). `evals/error_cases.py` lists a run's errors with their text, cache-only, under `data/` only. Error analysis: 14 examples in 4 groups (label conventions: PRICE "good for the price" = neutral in ViSFD, touch = FEATURES, promotions = SER&ACC; real misses; rejected outputs; urgency under-rated by few-shot). Paper: aspect 85.18 vs 84.48 (with OTHERS), sentiment per aspect 76.84 vs 63.06 (split and formula not stated in the paper). One doubtful gold label (adv-16) noted, not changed. Checkpoint D: the pair-F1 vs urgency trade-off and three options are in the conclusion.
 
 ### ✅ Checkpoint D (tag `v0.3.0`)
-- [ ] Production config chosen by rule; `.env` defaults updated · review the report with you
+- [x] Production config chosen by rule; `.env` defaults updated · review the report with you
+  - Decision (2026-12-17): ship the SPEC §7.3 winner, **`fewshot_dynamic_35`**: dynamic few-shot, primary `gemini-3.5-flash-lite`, fallback `gemini-3.1-flash-lite` (this replaces the Checkpoint B development default). The defaults in `Settings` and `.env.example` are updated, and the version is bumped to 0.3.0. The urgency weakness (gold-set urgency 0.620 against 0.787 for zero-shot 3.1) is documented as a known limitation (SPEC §7.3, `evals/REPORT.md`), and prompt v4 is in the backlog. The gold label `adv-16` is kept and documented: no test label changes after seeing results; it will be re-checked in the next label review.
 
 ## Phase 5: Ship
 
@@ -225,3 +226,9 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
 
 ### ✅ Checkpoint E: Done
 - [ ] Every item in SPEC §14 checked off, with evidence links in the release notes
+
+## Backlog (after v1.0)
+
+- [ ] **Prompt v4 for urgency and the dataset conventions** (from Checkpoint D / `evals/REPORT.md`)
+  - Tune on `dev_100` only. State rubric rules 1, 2 and 11 in the prompt. Align SCREEN (touch belongs to FEATURES), PRICE ("good for the price" is neutral) and promotions (SER&ACC) with the ViSFD guidelines.
+  - Then re-check the gold labels (`adv-16`), re-run the six configs on `test_500` and the gold set, and apply §7.3 again.

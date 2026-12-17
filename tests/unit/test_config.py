@@ -37,8 +37,9 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_llm_defaults_match_the_spec() -> None:
     settings = Settings(_env_file=None)
 
-    assert settings.primary_model == "gemini-3.1-flash-lite"
-    assert settings.fallback_model == "gemini-3.5-flash-lite"
+    # Checkpoint D (2026-12-17): the SPEC §7.3 winner, fewshot_dynamic_35, is production.
+    assert settings.primary_model == "gemini-3.5-flash-lite"
+    assert settings.fallback_model == "gemini-3.1-flash-lite"
     assert settings.llm_timeout_s == 15
     assert settings.google_api_key is None  # not needed for /healthz, tests or CI
 
