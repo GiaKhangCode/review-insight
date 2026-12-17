@@ -50,8 +50,9 @@ class Settings(BaseSettings):
     # SecretStr: shown as '**********' in repr, logs and dumps; read with get_secret_value().
     # Optional so /healthz, unit tests and CI run without a key; required in production.
     google_api_key: SecretStr | None = None
-    primary_model: str = "gemini-3.1-flash-lite"
-    fallback_model: str = "gemini-3.5-flash-lite"
+    # Checkpoint D (2026-12-17): the SPEC §7.3 winner on test_500 (evals/baseline.json).
+    primary_model: str = "gemini-3.5-flash-lite"
+    fallback_model: str = "gemini-3.1-flash-lite"
     llm_timeout_s: float = Field(default=15, gt=0, le=120)
 
     # --- Langfuse and prompts (T9) ---
