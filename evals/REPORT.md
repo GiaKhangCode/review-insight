@@ -125,8 +125,143 @@ Not a like-for-like comparison:
 
 ## Error analysis
 
-_Written by hand: 10 or more annotated errors (id, gold, predicted, why), grouped by kind._
+Errors of the production config (`fewshot_dynamic_35`). The aspect errors are from the full
+test split, the urgency and routing errors from the gold set. They were read with
+`evals/error_cases.py`, which prints the reviews locally. Here reviews are cited by id and
+described in words: UIT-ViSFD text is not quoted. Only the adversarial rows, which were
+written for this project, are quoted.
+
+**Where the aspect errors are.** 1,303 of the 2,224 test reviews have at least one wrong
+pair, and 731 of those have exactly one. Across the split the model:
+
+- **invented** 899 aspects: GENERAL 189, SCREEN 160, FEATURES 160, SER&ACC 100;
+- **missed** 641 aspects: GENERAL 150, SER&ACC 148, PERFORMANCE 127;
+- **gave the wrong sentiment** 569 times. One pair accounts for 122 of them (21%): PRICE
+  labelled `neutral` in gold and `positive` by the model. That pair is most of why PRICE has
+  a detection F1 of 0.920 but a sentiment F1 of only 0.607.
+
+### A. The model follows a different convention than the dataset
+
+These are counted as errors, but the model's answer is defensible. The fix is to align the
+prompt's definitions with the dataset's guidelines (on `dev_100`), not to change the model.
+
+- **E1. test-63, PRICE neutral -> positive.** A short, very positive review says the phone
+  is great for its price range. Gold: PRICE neutral. The model reads that remark as praise
+  of the price. In ViSFD, a phone judged against its price range is often a
+  neutral PRICE mention. This convention explains most of the 122 cases.
+- **E2. test-167, PRICE neutral -> positive.** The same convention, in calmer words: the
+  phone is called reasonable for its price range. Gold neutral, predicted positive. All the
+  other aspects of the review are right.
+- **E3. test-234, invented SCREEN negative.** The customer complains that the touch input
+  lags and that the SIM is not always detected. Gold files both under FEATURES. The model
+  keeps FEATURES for the SIM, but puts the touch complaint under SCREEN, because prompt v3
+  defines SCREEN as including "touch response". The prompt and the
+  dataset disagree on where touch belongs. That is a large share of the 160 invented SCREEN
+  labels.
+- **E4. test-265, missed SER&ACC positive.** The customer praises a bundle promotion (a
+  second phone at a reduced price). ViSFD files promotions under SER&ACC. The model labels
+  the review's praise of the price as PRICE, but gives the promotion no label at all. The
+  prompt's aspect list never mentions promotions; only the routing rubric does, under
+  `sales_pricing`.
+
+### B. Real misses
+
+- **E5. test-175, invented SCREEN negative.** The phone often hangs on the brand's startup
+  screen. Gold: PERFORMANCE negative only. The model adds SCREEN, with the words "screen" and
+  "often" as evidence: it matched the word, not the problem. The hang is a performance
+  failure.
+- **E6. test-147, missed SER&ACC neutral.** A short complaint about an unfixable fault ends
+  by asking the retailer for help. The model labels GENERAL negative and ignores the request
+  to the shop, which gold records as a SER&ACC mention.
+- **E7. test-25, missed SER&ACC negative.** An angry review about lag, heat and price, with
+  no mention of the shop, staff or delivery. Gold still has SER&ACC negative. This looks
+  like annotation noise rather than a model error. It is a reminder that some "misses" are
+  in the labels: the 148 missed SER&ACC should be read with that in mind.
+
+### C. Rejected outputs (5 of 2,224 after the repair retry)
+
+- **E8. test-1367, rejected as ungrounded.** A positive review typed partly without
+  diacritics. Four of the five rejections are ungrounded evidence: a quoted span is not a
+  substring of the review. The likely cause (a hypothesis: rejected evidence is not stored)
+  is that the model corrects spelling or adds diacritics when it quotes. The prompt forbids
+  this, and the repair retry fixes most cases (first-try acceptance 94.6% -> 99.8% on
+  `test_500`).
+- **E9. test-1532, rejected for schema.** A mixed review: the phone is fine but Wi-Fi drops
+  during games. The answer still failed the schema after the repair retry, so production
+  would answer 502 for it. One
+  schema rejection in 2,224 reviews.
+
+### D. Urgency and routing (gold set)
+
+The production config gets 30 gold rows wrong that zero-shot 3.1 gets right, and only 4 the
+other way round. Its errors go one way: it under-rates severity.
+
+- **E10. test-1139, medium -> low, product -> none.** After two months: average battery,
+  unstable signal, lag after a few games, and a camera worse than advertised, closed by an
+  overall verdict that the phone is fine for its price. The closing praise pulls the answer to `low`/`none`. Rule 1 of the
+  rubric (the worst issue sets the urgency) says `medium`. Zero-shot 3.1 gets it right. Rows
+  test-295, test-2088, test-1604 and test-1810 fail the same way.
+- **E11. test-829, high -> medium.** A part failed after two months: the customer cannot hear
+  the other side of a call. That is a defect, so `high`. The model says `medium`, as for a
+  disappointment. Same pattern: test-1759 (the phone will not charge to full), test-734
+  (rear camera and flash stopped working).
+- **E12. adv-12 `😡😡😡💩`, medium / customer_service -> low / none.** Both configs read an
+  emoji-only angry review as needing no follow-up. Labelling rule 11 says a clearly angry
+  review gets `medium` so that a person looks at it, but the prompt has no such rule. The
+  model is consistent; the prompt is incomplete.
+- **E13. adv-06 `mih mua dc 3 ngày mà máy nóg kinh khủg, sạc thì lâu vl, đòi hoàn tiền mà
+  shop k rep`, high / product -> high / customer_service.** Overheating, slow charging, a
+  refund demand and a shop that does not reply. Urgency is right in both configs; the route
+  differs. Labelling rule 5 (a device defect routes to `product`) chose `product`, but
+  `customer_service` is a reasonable reading: the action asked for is a refund from the
+  shop. Teencode itself is read correctly here.
+- **E14. adv-16 `Pin ok nhưng camera quality hơi bad, low light thì noise nhiều.`, high ->
+  low.** The production config says `low`, which is wrong: the camera complaint needs a
+  follow-up. Zero-shot 3.1 says `medium`. **The gold label `high` is itself doubtful**:
+  under rule 2, noisy low-light photos are a disappointment (`medium`), not a defect. It was
+  not changed after the results were seen. It is noted here and left for the label review.
 
 ## Conclusion
 
-_Written by hand._
+**Aspects.** The rule of SPEC §7.3, decided before the runs, selects `fewshot_dynamic_35`. It
+has the best pair F1 on `test_500` (0.793, against 0.742 for the TF-IDF baseline and 0.749
+for zero-shot 3.1). On the full test split it reaches 0.805 pair F1, with p95 latency 2.18 s
+and $0.82 per 1,000 reviews. Only 5 of 2,224 outputs are rejected, and 99.94% of the evidence
+spans are found in the review. Dynamic few-shot is the right lever for aspects: it gains
+0.03–0.04 pair F1 over zero-shot with the same model. Against the dataset paper, its
+sentiment-per-aspect score (76.84) is about 14 points above the Bi-LSTM's 63.06, and its
+aspect detection is level (85.18 against 84.48). The metrics differ in ways listed in
+section 5, so this is a direction, not a precise margin.
+
+**Urgency and routing.** The same few-shot examples make urgency worse. With the same model,
+urgency accuracy falls from zero-shot to static to dynamic: 0.787 -> 0.727 -> 0.673 on 3.1,
+and 0.747 -> 0.620 -> 0.620 on 3.5. The production config is the weakest on the gold set
+(urgency 0.620, routing 0.673). Zero-shot 3.1 is the best (0.787 and 0.807) and the cheapest.
+The examples show aspect labels only, never urgency, so they likely steer the model towards
+the tone of the review and away from the severity of its worst issue (E10, E11). This is a
+hypothesis to test on `dev_100`, not something the test data can settle.
+
+**Robustness.** Injection resistance is 5/5 for every config: no output followed an
+instruction hidden in a review. The weak spots are teencode (2–3 of 5 fully right) and
+emoji-only reviews, and the latter are a gap in the prompt rather than in the model (E12).
+
+**Decision for Checkpoint D.** §7.3 ranks configs by pair F1 only. Its winner is a
+trade-off: about +0.04 pair F1 against -0.17 urgency accuracy compared with zero-shot 3.1, at
+1.8x the cost. The options are:
+
+1. Ship the selected config as it is, and accept weaker triage.
+2. Keep dynamic few-shot and fix urgency in the prompt. A v4 prompt, tuned on `dev_100`
+   only, would state the rubric's rules 1, 2 and 11 and align SCREEN, PRICE and promotions
+   with the dataset (E1–E4, E10–E12). All configs would then be re-run.
+3. Split the work: few-shot for aspects, zero-shot for urgency and routing. This needs two
+   model calls per review, at about twice the cost and latency.
+
+**Limits of these numbers.**
+- Each config was run once. Gemini 3.x does not accept a temperature, so run-to-run
+  variance is unmeasured.
+- The gold set is small: 150 rows, 26 per star rating. `customer_service` and
+  `sales_pricing` have 4 and 3 rows, too few for per-route scores. One gold label (E14) is
+  doubtful.
+- Some test labels look noisy (E7).
+- The paper does not state its split or its sentiment formula.
+- Latency was measured from Vietnam, one request at a time, on paid tier 1.
