@@ -9,8 +9,8 @@ From `client.models.list()` (google-genai SDK):
 
 | Model | Role (SPEC §3) | Input limit | Output limit |
 |---|---|---|---|
-| `gemini-3.1-flash-lite` | `PRIMARY_MODEL` | 1,048,576 | 65,536 |
-| `gemini-3.5-flash-lite` | `FALLBACK_MODEL` and comparison model | 1,048,576 | 65,536 |
+| `gemini-3.5-flash-lite` | `PRIMARY_MODEL` (since Checkpoint D) | 1,048,576 | 65,536 |
+| `gemini-3.1-flash-lite` | `FALLBACK_MODEL` (primary until Checkpoint D) | 1,048,576 | 65,536 |
 | `gemini-embedding-2` | dynamic few-shot retrieval (T10) | 8,192 | n/a |
 
 A review is roughly 50–200 tokens, so context size is not a constraint.

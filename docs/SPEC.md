@@ -349,6 +349,8 @@ text ─► normalize (NFC, trim, collapse whitespace) ─► hash ─► cache 
 ### 7.3 Production-config selection rule (decided **before** seeing results)
 Choose the config with the highest pair F1 among those with p95 latency ≤ 3 s and cost ≤ 2× the cheapest LLM config. Ties go to the cheaper config.
 
+**Applied at Checkpoint D (2026-12-17):** the rule (`evals/select.py`) chose **`fewshot_dynamic_35`**: dynamic few-shot (k = 5, prompt v3) on `gemini-3.5-flash-lite`, with `gemini-3.1-flash-lite` as fallback. These are the defaults in `Settings` and `.env.example`. Pair F1 is 0.793 on `test_500` and 0.805 on the full test split, p95 2.18 s, $0.82 per 1,000 reviews. **Known limitation:** this config under-rates urgency. On the gold set its urgency accuracy is 0.620, against 0.787 for zero-shot 3.1, because the few-shot examples show aspect labels only (`evals/REPORT.md`). A prompt v4, tuned on `dev_100` only, is in the backlog.
+
 ### 7.4 Artifacts
 - `evals/results/<date>_<config>_<split>[_n<limit>].json`: raw metrics per run, with the config, git sha and seed (the split is in the name so a dev and a test run on the same day do not overwrite each other). Metrics only, no review text, so these files are committed. Each run is also logged as a Langfuse dataset run.
 - The runner refuses to score `train`, and refuses to score any review used to tune hyperparameters (the baseline tunes C on dev minus `dev_100`).
