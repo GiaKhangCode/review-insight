@@ -1,0 +1,19 @@
+*
+# Allowlist: everything above is ignored, and only what the image needs comes back in. A new
+# file (a copy of the dataset, a secret, an eval cache) stays out unless it is let in here.
+# Never let in: data/ (UIT-ViSFD is not redistributed), .env (secrets), evals/ (the cache
+# holds model answers), .venv (built for this machine, not for the image), tests/, .git.
+
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+!prompts
+!config
+!alembic.ini
+!migrations
+
+# Local build leftovers inside the allowed folders.
+**/__pycache__
+**/*.pyc
