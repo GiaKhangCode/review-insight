@@ -33,6 +33,36 @@ Integration tests (`tests/integration/`) run against their own `review_insight_t
 database on the same container and are skipped when Postgres is not running. In CI they
 always run, against a Postgres service container.
 
+## Run with Docker
+
+The production image builds from the [Dockerfile](Dockerfile) and runs with the database in
+compose. Keys are read from `.env` if it exists (copy `.env.example`); without them the API
+starts and `POST /v1/analyze` answers 503.
+
+```bash
+docker compose up -d --build                        # Postgres + the API on 127.0.0.1:8000
+docker compose run --rm api alembic upgrade head    # create the tables, from inside the image
+curl http://127.0.0.1:8000/healthz                  # {"status":"ok","version":...}
+```
+
+The image is a multi-stage uv build on `python:3.11-slim-trixie`. It runs as a non-root user
+with a `HEALTHCHECK` on `/healthz`, and its build context is an allowlist
+([.dockerignore](.dockerignore)). It contains no dataset, secrets or eval cache: the few-shot
+pool is loaded from the database at startup.
+
+**Image size (2026-12-17, v0.3.0):**
+
+| | Size |
+|---|---|
+| Uncompressed | 550 MB |
+| Compressed (gzip, close to a registry pull) | 113 MB |
+
+The uncompressed size breaks down as:
+- about 120 MB for the Python base image;
+- 277 MB for the virtual environment. Runtime dependencies only: numpy 73 MB (dynamic
+  few-shot), SQLAlchemy, zstandard, the Google SDK, cryptography, uvloop. No dev tools.
+- the rest is compiled bytecode.
+
 ## Data
 
 Evaluation uses the **UIT-ViSFD** dataset (Phan et al., 2021). It is downloaded by a script and is

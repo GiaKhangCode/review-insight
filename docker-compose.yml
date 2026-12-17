@@ -1,11 +1,32 @@
-# Local development services. The api service is added with the Dockerfile (T21).
-#   docker compose up -d db        start Postgres, then: uv run alembic upgrade head
-#   docker compose down            stop it (data is kept in the named volume)
-#   docker compose down -v         stop it and delete the data
+# Local services: Postgres, and the API built from the Dockerfile (T21).
+#   docker compose up -d db                        Postgres only (dev with `uv run`)
+#   docker compose up -d --build                   Postgres + the API image on :8000
+#   docker compose run --rm api alembic upgrade head   migrate, from inside the image
+#   docker compose down                            stop (data is kept in the named volume)
+#   docker compose down -v                         stop and delete the data
 # Credentials are for this local container only; they match LOCAL_DATABASE_URL in
 # src/review_insight/config.py, so local dev needs no DATABASE_URL.
 
 services:
+  api:
+    build: .
+    image: review-insight:local
+    depends_on:
+      db:
+        condition: service_healthy  # accepting connections, not just started
+    # Keys (GOOGLE_API_KEY, LANGFUSE_*, API_KEYS) and settings come from .env when it exists;
+    # without it the API still starts, and /v1/analyze answers 503.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside the compose network the database is the `db` service on its own port. This
+      # wins over a DATABASE_URL in .env, which points at the host (127.0.0.1:5433).
+      DATABASE_URL: postgresql+asyncpg://review:review@db:5432/review_insight
+    ports:
+      - "127.0.0.1:8000:8000"  # localhost only, like the database
+
+
   db:
     # Same major version as the Supabase project (PostgreSQL 17.12, checked in T11).
     image: postgres:17-alpine
