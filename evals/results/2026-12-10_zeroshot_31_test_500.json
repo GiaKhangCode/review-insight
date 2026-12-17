@@ -3,8 +3,8 @@
     "split": "test_500",
     "limit": null,
     "n": 500,
-    "git_sha": "8f25568",
-    "date": "2026-12-09",
+    "git_sha": "11ff1e9",
+    "date": "2026-12-10",
     "seed": 42
   },
   "config": {
@@ -37,6 +37,101 @@
       "tp": 1157,
       "fp": 405,
       "fn": 372
+    },
+    "pair_by_aspect": {
+      "macro_f1": 0.6819,
+      "per_aspect": {
+        "SCREEN": {
+          "precision": 0.4667,
+          "recall": 0.7636,
+          "f1": 0.5793,
+          "support": 55,
+          "tp": 42,
+          "fp": 48,
+          "fn": 13
+        },
+        "CAMERA": {
+          "precision": 0.8571,
+          "recall": 0.8571,
+          "f1": 0.8571,
+          "support": 140,
+          "tp": 120,
+          "fp": 20,
+          "fn": 20
+        },
+        "FEATURES": {
+          "precision": 0.6915,
+          "recall": 0.7879,
+          "f1": 0.7365,
+          "support": 165,
+          "tp": 130,
+          "fp": 58,
+          "fn": 35
+        },
+        "BATTERY": {
+          "precision": 0.8583,
+          "recall": 0.876,
+          "f1": 0.8671,
+          "support": 242,
+          "tp": 212,
+          "fp": 35,
+          "fn": 30
+        },
+        "PERFORMANCE": {
+          "precision": 0.7579,
+          "recall": 0.7549,
+          "f1": 0.7564,
+          "support": 253,
+          "tp": 191,
+          "fp": 61,
+          "fn": 62
+        },
+        "STORAGE": {
+          "precision": 0.1667,
+          "recall": 0.5,
+          "f1": 0.25,
+          "support": 2,
+          "tp": 1,
+          "fp": 5,
+          "fn": 1
+        },
+        "DESIGN": {
+          "precision": 0.8451,
+          "recall": 0.8,
+          "f1": 0.8219,
+          "support": 75,
+          "tp": 60,
+          "fp": 11,
+          "fn": 15
+        },
+        "PRICE": {
+          "precision": 0.3742,
+          "recall": 0.4394,
+          "f1": 0.4042,
+          "support": 132,
+          "tp": 58,
+          "fp": 97,
+          "fn": 74
+        },
+        "GENERAL": {
+          "precision": 0.8356,
+          "recall": 0.7554,
+          "f1": 0.7935,
+          "support": 323,
+          "tp": 244,
+          "fp": 48,
+          "fn": 79
+        },
+        "SER&ACC": {
+          "precision": 0.8182,
+          "recall": 0.6972,
+          "f1": 0.7529,
+          "support": 142,
+          "tp": 99,
+          "fp": 22,
+          "fn": 43
+        }
+      }
     },
     "aspect_detection": {
       "micro": {
@@ -163,7 +258,7 @@
         "schema": 0,
         "ungrounded": 5
       },
-      "cache_hits": 0
+      "cache_hits": 500
     }
   }
 }

@@ -15,6 +15,7 @@ from evals.metrics import (
     cost_per_1k,
     latency_percentiles,
     pair_scores,
+    pair_scores_by_aspect,
 )
 from review_insight.domain.enums import Aspect, Sentiment, Urgency
 
@@ -92,6 +93,23 @@ def test_pair_f1_counts_a_wrong_sentiment_as_one_fp_and_one_fn() -> None:
     # TP: (BATTERY,+), (PRICE,0) · FP: (CAMERA,+), (DESIGN,+), (GENERAL,+) · FN: (CAMERA,-)
     assert scores == PRF(tp=2, fp=3, fn=1)
     assert scores.f1 == pytest.approx(0.5)
+
+
+def test_pair_scores_by_aspect_split_the_pairs_by_their_aspect() -> None:
+    # T20: closer to the paper's sentiment score (macro over aspects, SA2SL Table 5).
+    by_aspect = pair_scores_by_aspect(GOLD, PRED)
+
+    assert by_aspect.per_aspect[A.BATTERY] == PRF(tp=1, fp=0, fn=0)
+    assert by_aspect.per_aspect[A.CAMERA] == PRF(tp=0, fp=1, fn=1)  # wrong sentiment
+    assert by_aspect.per_aspect[A.STORAGE] == PRF(0, 0, 0)  # all ten listed
+    # Present: BATTERY 1, CAMERA 0, PRICE 1, DESIGN 0, GENERAL 0 -> 2 / 5.
+    assert by_aspect.macro_f1 == pytest.approx(0.4)
+
+
+def test_the_aspects_pair_counts_add_up_to_the_micro_pair_score() -> None:
+    by_aspect = pair_scores_by_aspect(GOLD, PRED)
+
+    assert sum(by_aspect.per_aspect.values(), PRF(0, 0, 0)) == pair_scores(GOLD, PRED)
 
 
 def test_perfect_prediction_scores_one() -> None:
@@ -218,6 +236,19 @@ def test_set_metrics_match_sklearn(seed: int) -> None:
     assert pair_scores(gold, pred).f1 == pytest.approx(
         f1_score(y_true, y_pred, average="micro", zero_division=0)
     )
+
+    # Per aspect: the pairs of one aspect, scored together (micro within the aspect).
+    by_aspect = pair_scores_by_aspect(gold, pred)
+    for aspect in Aspect:
+        prefix = f"{aspect}#"
+        g = [{p for p in row if p.startswith(prefix)} for row in pairs_gold]
+        q = [{p for p in row if p.startswith(prefix)} for row in pairs_pred]
+        if not any(g) and not any(q):
+            continue
+        t, y = _binarize(g, q)
+        assert by_aspect.per_aspect[aspect].f1 == pytest.approx(
+            f1_score(t, y, average="micro", zero_division=0)
+        )
 
 
 @pytest.mark.parametrize("seed", range(20))

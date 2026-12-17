@@ -188,11 +188,12 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
   - Notes from Checkpoint B: (1) eval latency must include example selection (the query embedding), which it does not today; (2) re-run all 7 configs on the paid tier: the zero-shot and static latencies on `dev_100` were measured on the congested free tier, the dynamic ones on the paid tier, so they are not comparable.
   - Result (2026-12-10): all 6 LLM configs on `test_500` and the gold set, on the paid tier, with the query embedding in the dynamic latency (the embedding cache replays the original latency). `evals/select.py` applied §7.3: winner **`fewshot_dynamic_35`** (pair F1 0.793, p95 2.34 s, $0.83/1k); `fewshot_dynamic_31` (0.776) was excluded by p95 3.19 s, which only the embedding pushes over 3 s. Full test split: pair F1 0.805, p95 2.18 s, 99.8% accepted. Gold set: the winner is the weakest on urgency (0.620) and routing (0.673) and under-rates severity; zero-shot 3.1 is the best there (0.787 / 0.807). Injection resistance 5/5 for every config. Re-run from the cache: 0 API calls. Spent ~$3.93 of the $5 budget. The urgency trade-off is for Checkpoint D.
 
-- [ ] **T20: Evaluation report** (S) · deps: T19 · 🧑 you write the error analysis
+- [x] **T20: Evaluation report** (S) · deps: T19 · 🧑 you write the error analysis
   - Acceptance: `evals/report.py` generates the tables in `evals/REPORT.md` (comparison, per-aspect, confusion matrices, cost/latency) · you write 10+ annotated error examples and the conclusion · comparison with the paper's Bi-LSTM numbers
   - Verify: the report regenerates deterministically from the results files
   - Files: `evals/report.py`, `evals/REPORT.md`
   - 💡 error analysis
+  - Result (2026-12-17): `evals/report.py` regenerates the tables of `evals/REPORT.md` between GENERATED markers (byte-identical on re-run; hand-written sections kept). New metric `pair_by_aspect` (sentiment per aspect, macro), all T19 results re-scored from the cache (0 API calls). `evals/error_cases.py` lists a run's errors with their text, cache-only, under `data/` only. Error analysis: 14 examples in 4 groups (label conventions: PRICE "good for the price" = neutral in ViSFD, touch = FEATURES, promotions = SER&ACC; real misses; rejected outputs; urgency under-rated by few-shot). Paper: aspect 85.18 vs 84.48 (with OTHERS), sentiment per aspect 76.84 vs 63.06 (split and formula not stated in the paper). One doubtful gold label (adv-16) noted, not changed. Checkpoint D: the pair-F1 vs urgency trade-off and three options are in the conclusion.
 
 ### ✅ Checkpoint D (tag `v0.3.0`)
 - [ ] Production config chosen by rule; `.env` defaults updated · review the report with you

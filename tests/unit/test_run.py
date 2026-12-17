@@ -164,6 +164,24 @@ def test_score_reports_pair_detection_latency_and_cost(raw_dir: Path, samples_pa
     json.dumps(metrics)  # must be JSON-serializable as is
 
 
+def test_score_reports_the_sentiment_score_of_each_aspect(
+    raw_dir: Path, samples_path: Path
+) -> None:
+    # T20: the paper scores sentiment per aspect and macro-averages it (SA2SL, Table 5).
+    gold = select_reviews("test", raw_dir=raw_dir, samples_path=samples_path)
+    # Test.csv: BATTERY+, BATTERY-, CAMERA+, SER&ACC-, (nothing). Flip one sentiment.
+    pred = [review.labels for review in gold]
+    pred[1] = frozenset({(Aspect.BATTERY, Sentiment.POSITIVE)})
+
+    by_aspect = score(gold, pred, latencies_ms=[1.0] * 5, total_cost_usd=0.0)["pair_by_aspect"]
+
+    battery = by_aspect["per_aspect"]["BATTERY"]
+    assert (battery["tp"], battery["fp"], battery["fn"], battery["support"]) == (1, 1, 1, 2)
+    assert by_aspect["per_aspect"]["CAMERA"]["f1"] == 1.0
+    # Present: BATTERY 0.5, CAMERA 1, SER&ACC 1.
+    assert by_aspect["macro_f1"] == round((0.5 + 1 + 1) / 3, 4)
+
+
 # --- End to end --------------------------------------------------------------------------
 
 
