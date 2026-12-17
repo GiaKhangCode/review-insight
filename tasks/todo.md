@@ -201,10 +201,11 @@ Default verification for every task: `uv run ruff check . && uv run ruff format 
 
 ## Phase 5: Ship
 
-- [ ] **T21: Production Dockerfile** (S) · deps: Checkpoint C
+- [x] **T21: Production Dockerfile** (S) · deps: Checkpoint C
   - Acceptance: multi-stage build with uv, non-root user, `HEALTHCHECK`, slim image · compose runs the api image together with postgres
   - Verify: `docker build` passes · container serves `/healthz` · image size noted in the README
   - Files: `Dockerfile`, `.dockerignore`, `docker-compose.yml`
+  - Result (2026-12-17): multi-stage uv build (uv pinned 0.13.17, `--locked --no-editable`, dependencies layer before the code), same `python:3.11-slim-trixie` in both stages, non-root user (uid 999, files owned by root), `HEALTHCHECK` on `/healthz` with a 180 s start period, one uvicorn worker. `.dockerignore` is an allowlist (no `data/`, `.env`, `evals/`). Compose `api` service: `.env` optional, `DATABASE_URL` on `db:5432`, port 127.0.0.1:8000. Verified: build passes, healthy in ~24 s (pool loaded in 8.1 s), `/healthz` and `/readyz` OK, one real `/v1/analyze` call from the container (3.5, 1.2 s), `alembic` runs from the image. Size: 550 MB uncompressed, 113 MB compressed (README). 13 static tests in `tests/unit/test_container.py`. A stale `ghcr.io` login in Docker Desktop blocked the uv image pull until `docker logout ghcr.io`.
 
 - [ ] **T22: CI eval gate** (S) · deps: T19, T21
   - Acceptance: a CI job, path-filtered to `prompts/`, `src/review_insight/llm/` and `config/`, runs `smoke_50` with the production config and fails per SPEC §7.5 · `GOOGLE_API_KEY` and Langfuse keys stored as GH secrets · Docker build job on every PR
